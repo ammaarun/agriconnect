@@ -1,5 +1,7 @@
 package com.agriconnect.backend.controller;
 
+import com.agriconnect.backend.dto.LoginRequest;
+import com.agriconnect.backend.dto.LoginResponse;
 import com.agriconnect.backend.dto.RegisterConsumerRequest;
 import com.agriconnect.backend.dto.RegisterFarmerRequest;
 import com.agriconnect.backend.dto.RegistrationResponse;
@@ -32,5 +34,10 @@ public class AuthController {
     public ResponseEntity<RegistrationResponse> registerFarmer(
             @Valid @RequestBody RegisterFarmerRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(authService.registerFarmer(request));
+    }
+
+    @PostMapping("/login")
+    public ResponseEntity<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+        return ResponseEntity.ok(authService.login(request));
     }
 }

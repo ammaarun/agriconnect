@@ -1,17 +1,23 @@
 package com.agriconnect.backend.service.impl;
 
+import com.agriconnect.backend.dto.LoginRequest;
+import com.agriconnect.backend.dto.LoginResponse;
 import com.agriconnect.backend.dto.RegisterConsumerRequest;
 import com.agriconnect.backend.dto.RegisterFarmerRequest;
 import com.agriconnect.backend.dto.RegistrationResponse;
 import com.agriconnect.backend.entity.ConsumerProfile;
 import com.agriconnect.backend.entity.FarmerProfile;
 import com.agriconnect.backend.entity.User;
+import com.agriconnect.backend.enums.AccountStatus;
 import com.agriconnect.backend.enums.Role;
+import com.agriconnect.backend.exception.AccountBlockedException;
 import com.agriconnect.backend.exception.DuplicateResourceException;
+import com.agriconnect.backend.exception.InvalidCredentialsException;
 import com.agriconnect.backend.repository.ConsumerProfileRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
 import com.agriconnect.backend.repository.UserRepository;
 import com.agriconnect.backend.service.AuthService;
+import com.agriconnect.backend.service.TokenService;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,15 +31,23 @@ public class AuthServiceImpl implements AuthService {
     private final FarmerProfileRepository farmerProfileRepository;
     private final ConsumerProfileRepository consumerProfileRepository;
     private final PasswordEncoder passwordEncoder;
+    private final TokenService tokenService;
+
+    // A valid BCrypt hash used when the email is unknown, so that "unknown email"
+    // and "wrong password" take about the same time to answer.
+    private final String dummyHash;
 
     public AuthServiceImpl(UserRepository userRepository,
                            FarmerProfileRepository farmerProfileRepository,
                            ConsumerProfileRepository consumerProfileRepository,
-                           PasswordEncoder passwordEncoder) {
+                           PasswordEncoder passwordEncoder,
+                           TokenService tokenService) {
         this.userRepository = userRepository;
         this.farmerProfileRepository = farmerProfileRepository;
         this.consumerProfileRepository = consumerProfileRepository;
         this.passwordEncoder = passwordEncoder;
+        this.tokenService = tokenService;
+        this.dummyHash = passwordEncoder.encode("not-a-real-password");
     }
 
     @Override
@@ -71,6 +85,33 @@ public class AuthServiceImpl implements AuthService {
         return new RegistrationResponse(user.getId(), user.getEmail(), user.getFullName(),
                 user.getRole(),
                 "Registration successful. An admin will review your farm before you can publish products.");
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public LoginResponse login(LoginRequest request) {
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+
+        User user = userRepository.findByEmail(email).orElse(null);
+
+        // Always run one BCrypt comparison, even for unknown emails
+        String hashToCheck = (user != null) ? user.getPasswordHash() : dummyHash;
+        boolean passwordMatches = passwordEncoder.matches(request.password(), hashToCheck);
+
+        // Same message for "no such user" and "wrong password" so attackers can't find valid emails
+        if (user == null || !passwordMatches) {
+            throw new InvalidCredentialsException("Invalid email or password");
+        }
+
+        // Checked only after the password is correct
+        if (user.getStatus() == AccountStatus.BLOCKED) {
+            throw new AccountBlockedException("This account has been blocked. Please contact support.");
+        }
+
+        String token = tokenService.generateToken(user);
+
+        return new LoginResponse(token, "Bearer", tokenService.getExpirationSeconds(),
+                user.getId(), user.getEmail(), user.getFullName(), user.getRole());
     }
 
     private User createUser(String fullName, String email, String rawPassword,

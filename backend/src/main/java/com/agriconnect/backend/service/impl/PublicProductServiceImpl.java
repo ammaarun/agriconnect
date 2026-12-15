@@ -5,9 +5,6 @@ import com.agriconnect.backend.dto.ProductImageResponse;
 import com.agriconnect.backend.dto.PublicProductDetailResponse;
 import com.agriconnect.backend.dto.PublicProductSummaryResponse;
 import com.agriconnect.backend.entity.Product;
-import com.agriconnect.backend.entity.ProductImage;
-import com.agriconnect.backend.enums.AccountStatus;
-import com.agriconnect.backend.enums.ApprovalStatus;
 import com.agriconnect.backend.enums.FarmingType;
 import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.ResourceNotFoundException;
@@ -18,6 +15,7 @@ import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.ProductSpecifications;
 import com.agriconnect.backend.service.PublicProductService;
 import com.agriconnect.backend.util.PaginationUtil;
+import com.agriconnect.backend.util.ProductPolicy;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -27,7 +25,6 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 @Service
 public class PublicProductServiceImpl implements PublicProductService {
@@ -76,13 +73,8 @@ public class PublicProductServiceImpl implements PublicProductService {
                 .map(Product::getId)
                 .toList();
 
-        Map<UUID, String> primaryImages = productIds.isEmpty()
-                ? Map.of()
-                : productImageRepository.findByProductIdInAndPrimaryImageTrue(productIds).stream()
-                        .collect(Collectors.toMap(
-                                img -> img.getProduct().getId(),
-                                ProductImage::getImageUrl,
-                                (first, second) -> first));
+        Map<UUID, String> primaryImages = ProductPolicy.loadPrimaryImageUrls(
+                productImageRepository, productIds);
 
         Page<PublicProductSummaryResponse> mapped = result.map(
                 product -> publicProductMapper.toSummary(product, primaryImages.get(product.getId())));
@@ -96,7 +88,7 @@ public class PublicProductServiceImpl implements PublicProductService {
         Product product = productRepository.findWithDetailsById(productId)
                 .orElseThrow(() -> new ResourceNotFoundException("Product not found"));
 
-        if (!isPubliclyVisible(product)) {
+        if (!ProductPolicy.isPubliclyAvailable(product)) {
             throw new ResourceNotFoundException("Product not found");
         }
 
@@ -118,13 +110,5 @@ public class PublicProductServiceImpl implements PublicProductService {
         if (minPrice != null && maxPrice != null && minPrice.compareTo(maxPrice) > 0) {
             throw new BadRequestException("minPrice cannot be greater than maxPrice");
         }
-    }
-
-    private boolean isPubliclyVisible(Product product) {
-        return product.getApprovalStatus() == ApprovalStatus.APPROVED
-                && product.isActive()
-                && product.getCategory().isActive()
-                && product.getFarmer().getApprovalStatus() == ApprovalStatus.APPROVED
-                && product.getFarmer().getUser().getStatus() == AccountStatus.ACTIVE;
     }
 }

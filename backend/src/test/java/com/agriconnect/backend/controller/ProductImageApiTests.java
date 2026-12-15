@@ -1,0 +1,330 @@
+package com.agriconnect.backend.controller;
+
+import com.agriconnect.backend.entity.Category;
+import com.agriconnect.backend.entity.FarmerProfile;
+import com.agriconnect.backend.entity.Product;
+import com.agriconnect.backend.entity.ProductImage;
+import com.agriconnect.backend.entity.User;
+import com.agriconnect.backend.enums.ApprovalStatus;
+import com.agriconnect.backend.enums.FarmingType;
+import com.agriconnect.backend.enums.MeasurementUnit;
+import com.agriconnect.backend.enums.Role;
+import com.agriconnect.backend.repository.CategoryRepository;
+import com.agriconnect.backend.repository.FarmerProfileRepository;
+import com.agriconnect.backend.repository.ProductImageRepository;
+import com.agriconnect.backend.repository.ProductRepository;
+import com.agriconnect.backend.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@Transactional
+class ProductImageApiTests {
+
+    @TempDir
+    static Path tempUploadDir;
+
+    @DynamicPropertySource
+    static void overrideStorageDir(DynamicPropertyRegistry registry) {
+        registry.add("app.storage.product-images-dir", () -> tempUploadDir.toAbsolutePath().toString());
+    }
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private FarmerProfileRepository farmerProfileRepository;
+
+    @Autowired
+    private CategoryRepository categoryRepository;
+
+    @Autowired
+    private ProductRepository productRepository;
+
+    @Autowired
+    private ProductImageRepository productImageRepository;
+
+    private FarmerProfile ownerFarmer;
+    private FarmerProfile otherFarmer;
+    private Product product;
+    private Product deletedProduct;
+
+    private static final byte[] VALID_PNG_BYTES = new byte[]{
+            (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R'
+    };
+
+    private static final byte[] VALID_JPEG_BYTES = new byte[]{
+            (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'
+    };
+
+    @BeforeEach
+    void setUp() {
+        ownerFarmer = createFarmer("phase7.owner@test.local", "Phase7 Owner Farm");
+        otherFarmer = createFarmer("phase7.other@test.local", "Phase7 Other Farm");
+
+        Category category = new Category();
+        category.setName("Phase7 Fruits");
+        category.setSlug("phase7-fruits");
+        category.setActive(true);
+        category = categoryRepository.saveAndFlush(category);
+
+        product = createProduct(ownerFarmer, category, "Phase7 Alphonso Mango", true);
+        deletedProduct = createProduct(ownerFarmer, category, "Phase7 Deleted Mango", false);
+    }
+
+    @Test
+    void uploadAndServeImage_validPng_storesSafelyAndServesPublicly() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "../../evil-name.png", "image/png", VALID_PNG_BYTES);
+
+        MvcResult result = mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(file)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.productId").value(product.getId().toString()))
+                .andExpect(jsonPath("$.primary").value(true))
+                .andExpect(jsonPath("$.sortOrder").value(0))
+                .andReturn();
+
+        List<ProductImage> saved = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        assertThat(saved).hasSize(1);
+        String imageUrl = saved.getFirst().getImageUrl();
+        assertThat(imageUrl).startsWith("/api/product-images/").endsWith(".png");
+        assertThat(imageUrl).doesNotContain("evil-name");
+
+        String storedFilename = imageUrl.substring("/api/product-images/".length());
+        assertThat(Files.exists(tempUploadDir.resolve(storedFilename))).isTrue();
+
+        // Public serving works without authentication and returns nosniff + exact bytes
+        mockMvc.perform(get(imageUrl))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_PNG))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(content().bytes(VALID_PNG_BYTES));
+
+        assertThat(result.getResponse().getContentAsString()).contains(imageUrl);
+    }
+
+    @Test
+    void uploadImage_invalidTypeSpoofedMagicBytesEmptyOrOversized_rejected() throws Exception {
+        // Spoofed content-type (plain text claiming image/jpeg)
+        MockMultipartFile spoofed = new MockMultipartFile(
+                "file", "fake.jpg", "image/jpeg", "not-actually-a-jpeg".getBytes());
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(spoofed)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message")
+                        .value("File content does not match a valid JPEG, PNG, or WebP image"));
+
+        // Unsupported SVG MIME type
+        MockMultipartFile svg = new MockMultipartFile(
+                "file", "xss.svg", "image/svg+xml", "<svg/>".getBytes());
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(svg)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Only JPEG, PNG, and WebP images are allowed"));
+
+        // Empty file
+        MockMultipartFile empty = new MockMultipartFile(
+                "file", "empty.png", "image/png", new byte[0]);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(empty)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest());
+
+        // Over 5 MB
+        byte[] overLimit = new byte[(5 * 1024 * 1024) + 10];
+        System.arraycopy(VALID_PNG_BYTES, 0, overLimit, 0, VALID_PNG_BYTES.length);
+        MockMultipartFile oversized = new MockMultipartFile(
+                "file", "huge.png", "image/png", overLimit);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(oversized)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("File size exceeds the 5 MB limit"));
+
+        assertThat(productImageRepository.countByProductId(product.getId())).isZero();
+    }
+
+    @Test
+    void uploadListSetPrimaryDelete_nonOwnerOrUnauth_forbiddenOrUnauthorized() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "mango.jpg", "image/jpeg", VALID_JPEG_BYTES);
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(file))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(file)
+                        .with(farmerJwt(otherFarmer)))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/farmer/products/{id}/images", product.getId())
+                        .with(farmerJwt(otherFarmer)))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/farmer/products/{id}/images/{imageId}/primary",
+                        product.getId(), UUID.randomUUID())
+                        .with(farmerJwt(otherFarmer)))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(delete("/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), UUID.randomUUID())
+                        .with(farmerJwt(otherFarmer)))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void uploadImage_deletedProductOrExceedingMaxCount_rejected() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "mango.jpg", "image/jpeg", VALID_JPEG_BYTES);
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", deletedProduct.getId())
+                        .file(file)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("Cannot upload images for a deleted product"));
+
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                            .file(file)
+                            .with(farmerJwt(ownerFarmer)))
+                    .andExpect(status().isCreated());
+        }
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(file)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("A product can have at most 5 images"));
+    }
+
+    @Test
+    void setPrimaryAndDeleteImage_promotesNextPrimaryAndDeletesFileFromDisk() throws Exception {
+        MockMultipartFile png = new MockMultipartFile("file", "first.png", "image/png", VALID_PNG_BYTES);
+        MockMultipartFile jpg = new MockMultipartFile("file", "second.jpg", "image/jpeg", VALID_JPEG_BYTES);
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(png)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(jpg)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.primary").value(false));
+
+        List<ProductImage> images = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        assertThat(images).hasSize(2);
+        ProductImage first = images.get(0);
+        ProductImage second = images.get(1);
+
+        // Switch primary to second image
+        mockMvc.perform(patch("/api/farmer/products/{id}/images/{imageId}/primary",
+                        product.getId(), second.getId())
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.primary").value(true));
+
+        // Delete second (currently primary) -> first is promoted back to primary, disk file removed
+        String secondFilename = second.getImageUrl().substring("/api/product-images/".length());
+        assertThat(Files.exists(tempUploadDir.resolve(secondFilename))).isTrue();
+
+        mockMvc.perform(delete("/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), second.getId())
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isNoContent());
+
+        assertThat(Files.exists(tempUploadDir.resolve(secondFilename))).isFalse();
+
+        List<ProductImage> remaining = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        assertThat(remaining).hasSize(1);
+        assertThat(remaining.getFirst().getId()).isEqualTo(first.getId());
+        assertThat(remaining.getFirst().isPrimaryImage()).isTrue();
+    }
+
+    @Test
+    void serveImage_invalidFilenameOrMissing_returnsNotFound() throws Exception {
+        mockMvc.perform(get("/api/product-images/application.properties"))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(get("/api/product-images/{name}", UUID.randomUUID() + ".png"))
+                .andExpect(status().isNotFound());
+    }
+
+    private JwtRequestPostProcessor farmerJwt(FarmerProfile farmer) {
+        return jwt()
+                .jwt(builder -> builder.subject(farmer.getUser().getId().toString()))
+                .authorities(new SimpleGrantedAuthority("ROLE_FARMER"));
+    }
+
+    private FarmerProfile createFarmer(String email, String farmName) {
+        User user = new User();
+        user.setEmail(email);
+        user.setPasswordHash("hashed-placeholder");
+        user.setFullName("Phase7 Farmer");
+        user.setPhone("9876543210");
+        user.setRole(Role.FARMER);
+        user = userRepository.saveAndFlush(user);
+
+        FarmerProfile profile = new FarmerProfile();
+        profile.setUser(user);
+        profile.setFarmName(farmName);
+        profile.setCity("Ratnagiri");
+        profile.setState("Maharashtra");
+        profile.setApprovalStatus(ApprovalStatus.APPROVED);
+        return farmerProfileRepository.saveAndFlush(profile);
+    }
+
+    private Product createProduct(FarmerProfile farmer, Category category, String name, boolean active) {
+        Product p = new Product();
+        p.setFarmer(farmer);
+        p.setCategory(category);
+        p.setName(name);
+        p.setPrice(new BigDecimal("250.00"));
+        p.setUnit(MeasurementUnit.KG);
+        p.setAvailableQuantity(new BigDecimal("25.00"));
+        p.setFarmingType(FarmingType.ORGANIC);
+        p.setActive(active);
+        return productRepository.saveAndFlush(p);
+    }
+}

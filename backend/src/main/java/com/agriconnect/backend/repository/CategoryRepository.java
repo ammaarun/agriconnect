@@ -17,4 +17,6 @@ public interface CategoryRepository extends JpaRepository<Category, UUID> {
     boolean existsByNameIgnoreCaseAndIdNot(String name, UUID id);
 
     boolean existsBySlug(String slug);
+
+    long countByActiveTrue();
 }

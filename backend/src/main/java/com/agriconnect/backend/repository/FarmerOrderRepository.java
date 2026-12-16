@@ -6,7 +6,10 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
+import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -27,4 +30,12 @@ public interface FarmerOrderRepository extends JpaRepository<FarmerOrder, UUID> 
     List<FarmerOrder> findByOrderIdOrderByCreatedAtAsc(UUID orderId);
 
     List<FarmerOrder> findByOrderIdIn(Collection<UUID> orderIds);
+
+    long countByFarmerId(UUID farmerId);
+
+    long countByFarmerIdAndStatusIn(UUID farmerId, Collection<FarmerOrderStatus> statuses);
+
+    @Query("SELECT COALESCE(SUM(fo.totalAmount), 0) FROM FarmerOrder fo WHERE fo.farmer.id = :farmerId AND fo.status IN :statuses")
+    BigDecimal sumTotalAmountByFarmerIdAndStatusIn(@Param("farmerId") UUID farmerId,
+                                                   @Param("statuses") Collection<FarmerOrderStatus> statuses);
 }

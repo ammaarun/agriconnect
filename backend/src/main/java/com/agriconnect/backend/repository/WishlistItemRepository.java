@@ -16,4 +16,6 @@ public interface WishlistItemRepository extends JpaRepository<WishlistItem, UUID
     Optional<WishlistItem> findByWishlistIdAndProductId(UUID wishlistId, UUID productId);
 
     boolean existsByWishlistIdAndProductId(UUID wishlistId, UUID productId);
+
+    long countByWishlistUserId(UUID userId);
 }

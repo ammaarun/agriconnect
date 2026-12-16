@@ -1,6 +1,7 @@
 package com.agriconnect.backend.repository;
 
 import com.agriconnect.backend.entity.Product;
+import com.agriconnect.backend.enums.ApprovalStatus;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -12,6 +13,7 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -29,4 +31,19 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
     @Override
     @EntityGraph(attributePaths = {"farmer", "farmer.user", "category"})
     Page<Product> findAll(Specification<Product> spec, Pageable pageable);
+
+    long countByApprovalStatusAndActiveTrue(ApprovalStatus approvalStatus);
+
+    long countByFarmerIdAndActiveTrue(UUID farmerId);
+
+    long countByFarmerIdAndApprovalStatusAndActiveTrue(UUID farmerId, ApprovalStatus approvalStatus);
+
+    long countByFarmerIdAndActiveTrueAndAvailableQuantityGreaterThanAndAvailableQuantityLessThanEqual(
+            UUID farmerId, BigDecimal minExclusive, BigDecimal maxInclusive);
+
+    long countByFarmerIdAndActiveTrueAndAvailableQuantityLessThanEqual(UUID farmerId, BigDecimal threshold);
+
+    @EntityGraph(attributePaths = {"farmer", "farmer.user", "category"})
+    List<Product> findTop5ByFarmerIdAndActiveTrueAndAvailableQuantityLessThanEqualOrderByAvailableQuantityAsc(
+            UUID farmerId, BigDecimal threshold);
 }

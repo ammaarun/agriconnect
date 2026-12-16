@@ -22,4 +22,6 @@ public interface FarmerProfileRepository extends JpaRepository<FarmerProfile, UU
     @Override
     @EntityGraph(attributePaths = "user")
     Page<FarmerProfile> findAll(Pageable pageable);
+
+    long countByApprovalStatus(ApprovalStatus approvalStatus);
 }

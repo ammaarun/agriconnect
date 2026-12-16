@@ -1,9 +1,14 @@
 package com.agriconnect.backend.service.impl;
 
+import com.agriconnect.backend.dto.CancelOrderRequest;
 import com.agriconnect.backend.dto.CreateOrderRequest;
+import com.agriconnect.backend.dto.CreateRefundRequest;
+import com.agriconnect.backend.dto.OrderCancellationResponse;
 import com.agriconnect.backend.dto.OrderResponse;
 import com.agriconnect.backend.dto.OrderSummaryResponse;
+import com.agriconnect.backend.dto.OrderTrackingResponse;
 import com.agriconnect.backend.dto.PageResponse;
+import com.agriconnect.backend.dto.RefundResponse;
 import com.agriconnect.backend.entity.Address;
 import com.agriconnect.backend.entity.Cart;
 import com.agriconnect.backend.entity.CartItem;
@@ -13,11 +18,16 @@ import com.agriconnect.backend.entity.FarmerProfile;
 import com.agriconnect.backend.entity.InventoryTransaction;
 import com.agriconnect.backend.entity.Order;
 import com.agriconnect.backend.entity.OrderItem;
+import com.agriconnect.backend.entity.Payment;
 import com.agriconnect.backend.entity.Product;
+import com.agriconnect.backend.entity.Refund;
 import com.agriconnect.backend.entity.User;
 import com.agriconnect.backend.enums.FarmerOrderStatus;
 import com.agriconnect.backend.enums.InventoryTransactionType;
+import com.agriconnect.backend.enums.NotificationType;
 import com.agriconnect.backend.enums.OrderStatus;
+import com.agriconnect.backend.enums.PaymentStatus;
+import com.agriconnect.backend.enums.RefundStatus;
 import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.InvalidStateException;
 import com.agriconnect.backend.exception.ResourceNotFoundException;
@@ -29,9 +39,14 @@ import com.agriconnect.backend.repository.FarmerOrderRepository;
 import com.agriconnect.backend.repository.FarmerOrderStatusHistoryRepository;
 import com.agriconnect.backend.repository.InventoryTransactionRepository;
 import com.agriconnect.backend.repository.OrderRepository;
+import com.agriconnect.backend.repository.PaymentRepository;
 import com.agriconnect.backend.repository.ProductRepository;
+import com.agriconnect.backend.repository.RefundRepository;
 import com.agriconnect.backend.service.ConsumerOrderService;
 import com.agriconnect.backend.service.DeliveryPricingService;
+import com.agriconnect.backend.service.NotificationService;
+import com.agriconnect.backend.service.PaymentService;
+import com.agriconnect.backend.service.StockRestorationService;
 import com.agriconnect.backend.util.PaginationUtil;
 import com.agriconnect.backend.util.ProductPolicy;
 import org.springframework.data.domain.Page;
@@ -47,9 +62,11 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -60,6 +77,13 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
     private static final DateTimeFormatter ORDER_DATE_FMT =
             DateTimeFormatter.ofPattern("yyyyMMdd").withZone(ZoneOffset.UTC);
 
+    private static final Set<FarmerOrderStatus> CANCELLABLE_SHIPMENT_STATUSES = EnumSet.of(
+            FarmerOrderStatus.PLACED,
+            FarmerOrderStatus.CONFIRMED,
+            FarmerOrderStatus.PROCESSING,
+            FarmerOrderStatus.PACKED
+    );
+
     private final OrderRepository orderRepository;
     private final FarmerOrderRepository farmerOrderRepository;
     private final FarmerOrderStatusHistoryRepository statusHistoryRepository;
@@ -68,7 +92,12 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
     private final CartItemRepository cartItemRepository;
     private final ProductRepository productRepository;
     private final InventoryTransactionRepository inventoryTransactionRepository;
+    private final PaymentRepository paymentRepository;
+    private final RefundRepository refundRepository;
     private final DeliveryPricingService deliveryPricingService;
+    private final StockRestorationService stockRestorationService;
+    private final PaymentService paymentService;
+    private final NotificationService notificationService;
     private final OrderMapper orderMapper;
 
     public ConsumerOrderServiceImpl(OrderRepository orderRepository,
@@ -79,7 +108,12 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
                                     CartItemRepository cartItemRepository,
                                     ProductRepository productRepository,
                                     InventoryTransactionRepository inventoryTransactionRepository,
+                                    PaymentRepository paymentRepository,
+                                    RefundRepository refundRepository,
                                     DeliveryPricingService deliveryPricingService,
+                                    StockRestorationService stockRestorationService,
+                                    PaymentService paymentService,
+                                    NotificationService notificationService,
                                     OrderMapper orderMapper) {
         this.orderRepository = orderRepository;
         this.farmerOrderRepository = farmerOrderRepository;
@@ -89,7 +123,12 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
         this.cartItemRepository = cartItemRepository;
         this.productRepository = productRepository;
         this.inventoryTransactionRepository = inventoryTransactionRepository;
+        this.paymentRepository = paymentRepository;
+        this.refundRepository = refundRepository;
         this.deliveryPricingService = deliveryPricingService;
+        this.stockRestorationService = stockRestorationService;
+        this.paymentService = paymentService;
+        this.notificationService = notificationService;
         this.orderMapper = orderMapper;
     }
 
@@ -221,9 +260,23 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
             history.setChangedBy(consumerUser);
             history.setNote("Order placed");
             historyEntries.add(history);
+
+            notificationService.notify(
+                    fo.getFarmer().getUser(),
+                    NotificationType.NEW_ORDER,
+                    "New Order Received",
+                    "Order " + savedOrder.getOrderNumber() + " has a new shipment for " + fo.getFarmer().getFarmName(),
+                    fo.getId());
         }
         statusHistoryRepository.saveAll(historyEntries);
         inventoryTransactionRepository.saveAll(pendingLedger);
+
+        notificationService.notify(
+                consumerUser,
+                NotificationType.NEW_ORDER,
+                "Order Placed",
+                "Your order " + savedOrder.getOrderNumber() + " has been placed successfully.",
+                savedOrder.getId());
 
         cartItemRepository.deleteByCartId(cart.getId());
         cartItemRepository.flush();
@@ -257,24 +310,144 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
     @Override
     @Transactional(readOnly = true)
     public OrderResponse getMyOrder(UUID userId, UUID orderId) {
+        Order order = findOwnedOrder(userId, orderId);
+        return loadFullOrderResponse(order);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderTrackingResponse trackOrder(UUID userId, UUID orderId) {
+        Order order = findOwnedOrder(userId, orderId);
+        List<FarmerOrder> farmerOrders = farmerOrderRepository.findByOrderIdOrderByCreatedAtAsc(order.getId());
+        Map<UUID, List<FarmerOrderStatusHistory>> historyByFarmerOrder = loadHistoryMap(farmerOrders);
+        return orderMapper.toTrackingResponse(order, farmerOrders, historyByFarmerOrder);
+    }
+
+    @Override
+    @Transactional
+    public OrderCancellationResponse cancelOrder(UUID userId, UUID orderId, CancelOrderRequest request) {
+        Order order = findOwnedOrder(userId, orderId);
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            throw new InvalidStateException("This order is already cancelled");
+        }
+        if (order.getStatus() == OrderStatus.COMPLETED) {
+            throw new InvalidStateException("Completed orders cannot be cancelled");
+        }
+
+        List<FarmerOrder> farmerOrders = farmerOrderRepository.findByOrderIdOrderByCreatedAtAsc(order.getId());
+        for (FarmerOrder fo : farmerOrders) {
+            FarmerOrderStatus s = fo.getStatus();
+            if (s != FarmerOrderStatus.REJECTED
+                    && s != FarmerOrderStatus.CANCELLED
+                    && !CANCELLABLE_SHIPMENT_STATUSES.contains(s)) {
+                throw new InvalidStateException(
+                        "Order cannot be cancelled after shipment status reaches " + s);
+            }
+        }
+
+        String reason = request.reason().trim();
+        User consumerUser = order.getUser();
+        List<FarmerOrderStatusHistory> cancelHistories = new ArrayList<>();
+
+        for (FarmerOrder fo : farmerOrders) {
+            if (CANCELLABLE_SHIPMENT_STATUSES.contains(fo.getStatus())) {
+                fo.setStatus(FarmerOrderStatus.CANCELLED);
+                fo.setStatusReason(reason);
+                farmerOrderRepository.save(fo);
+
+                FarmerOrderStatusHistory history = new FarmerOrderStatusHistory();
+                history.setFarmerOrder(fo);
+                history.setStatus(FarmerOrderStatus.CANCELLED);
+                history.setChangedBy(consumerUser);
+                history.setNote("Cancelled by customer: " + reason);
+                cancelHistories.add(history);
+
+                stockRestorationService.restoreFarmerOrderStock(
+                        fo, consumerUser, "Cancelled order " + order.getOrderNumber());
+
+                notificationService.notify(
+                        fo.getFarmer().getUser(),
+                        NotificationType.ORDER_CANCELLED,
+                        "Order Cancelled",
+                        "Customer cancelled shipment for order " + order.getOrderNumber() + ".",
+                        fo.getId());
+            }
+        }
+        statusHistoryRepository.saveAll(cancelHistories);
+
+        order.setStatus(OrderStatus.CANCELLED);
+        order.setCancellationReason(reason);
+        order.setCancelledAt(Instant.now());
+        Order savedOrder = orderRepository.saveAndFlush(order);
+
+        cancelPendingPayments(savedOrder);
+        RefundResponse refund = processCancellationRefundIfPaid(savedOrder, reason);
+
+        notificationService.notify(
+                consumerUser,
+                NotificationType.ORDER_CANCELLED,
+                "Order Cancelled",
+                "Order " + savedOrder.getOrderNumber() + " has been cancelled."
+                        + (refund != null ? " Refund of INR " + refund.amount() + " processed." : ""),
+                savedOrder.getId());
+
+        return new OrderCancellationResponse(loadFullOrderResponse(savedOrder), refund);
+    }
+
+    private void cancelPendingPayments(Order order) {
+        paymentRepository.findByOrderIdOrderByCreatedAtDesc(order.getId()).stream()
+                .filter(p -> p.getStatus() == PaymentStatus.PENDING)
+                .forEach(p -> {
+                    p.setStatus(PaymentStatus.FAILED);
+                    p.setFailureReason("Order cancelled");
+                    paymentRepository.save(p);
+                });
+    }
+
+    private RefundResponse processCancellationRefundIfPaid(Order order, String reason) {
+        Payment paid = paymentRepository
+                .findFirstByOrderIdAndStatusOrderByCreatedAtDesc(order.getId(), PaymentStatus.SUCCESS)
+                .orElse(null);
+        if (paid == null) {
+            return null;
+        }
+
+        BigDecimal alreadyRefunded = refundRepository
+                .findByPaymentIdAndStatusIn(paid.getId(), List.of(RefundStatus.PENDING, RefundStatus.PROCESSED))
+                .stream()
+                .map(Refund::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        BigDecimal remainingRefundable = paid.getAmount().subtract(alreadyRefunded);
+        if (remainingRefundable.compareTo(BigDecimal.ZERO) <= 0) {
+            return null;
+        }
+
+        return paymentService.refundPayment(
+                paid.getId(),
+                new CreateRefundRequest(null, remainingRefundable, "Order cancelled: " + reason));
+    }
+
+    private Order findOwnedOrder(UUID userId, UUID orderId) {
         Order order = orderRepository.findWithUserById(orderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found"));
         if (!order.getUser().getId().equals(userId)) {
             throw new AccessDeniedException("You do not own this order");
         }
-        return loadFullOrderResponse(order);
+        return order;
     }
 
     private OrderResponse loadFullOrderResponse(Order order) {
         List<FarmerOrder> farmerOrders = farmerOrderRepository.findByOrderIdOrderByCreatedAtAsc(order.getId());
-        List<UUID> foIds = farmerOrders.stream().map(FarmerOrder::getId).toList();
+        return orderMapper.toOrderResponse(order, farmerOrders, loadHistoryMap(farmerOrders));
+    }
 
-        Map<UUID, List<FarmerOrderStatusHistory>> historyByFarmerOrder = foIds.isEmpty()
+    private Map<UUID, List<FarmerOrderStatusHistory>> loadHistoryMap(List<FarmerOrder> farmerOrders) {
+        List<UUID> foIds = farmerOrders.stream().map(FarmerOrder::getId).toList();
+        return foIds.isEmpty()
                 ? Map.of()
                 : statusHistoryRepository.findByFarmerOrderIdInOrderByCreatedAtAsc(foIds).stream()
                         .collect(Collectors.groupingBy(h -> h.getFarmerOrder().getId()));
-
-        return orderMapper.toOrderResponse(order, farmerOrders, historyByFarmerOrder);
     }
 
     private void copyShippingAddress(Order order, Address address) {

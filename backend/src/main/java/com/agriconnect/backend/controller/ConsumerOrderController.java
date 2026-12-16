@@ -1,8 +1,11 @@
 package com.agriconnect.backend.controller;
 
+import com.agriconnect.backend.dto.CancelOrderRequest;
 import com.agriconnect.backend.dto.CreateOrderRequest;
+import com.agriconnect.backend.dto.OrderCancellationResponse;
 import com.agriconnect.backend.dto.OrderResponse;
 import com.agriconnect.backend.dto.OrderSummaryResponse;
+import com.agriconnect.backend.dto.OrderTrackingResponse;
 import com.agriconnect.backend.dto.PageResponse;
 import com.agriconnect.backend.enums.OrderStatus;
 import com.agriconnect.backend.service.ConsumerOrderService;
@@ -57,5 +60,18 @@ public class ConsumerOrderController {
     @GetMapping("/{id}")
     public OrderResponse getMyOrder(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
         return consumerOrderService.getMyOrder(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/tracking")
+    public OrderTrackingResponse trackOrder(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return consumerOrderService.trackOrder(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PostMapping("/{id}/cancel")
+    public OrderCancellationResponse cancelOrder(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID id,
+            @Valid @RequestBody CancelOrderRequest request) {
+        return consumerOrderService.cancelOrder(UUID.fromString(jwt.getSubject()), id, request);
     }
 }

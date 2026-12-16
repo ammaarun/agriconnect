@@ -9,6 +9,7 @@ import com.agriconnect.backend.entity.FarmerOrder;
 import com.agriconnect.backend.entity.Order;
 import com.agriconnect.backend.entity.Payment;
 import com.agriconnect.backend.entity.Refund;
+import com.agriconnect.backend.enums.NotificationType;
 import com.agriconnect.backend.enums.OrderStatus;
 import com.agriconnect.backend.enums.PaymentMethod;
 import com.agriconnect.backend.enums.PaymentStatus;
@@ -22,6 +23,7 @@ import com.agriconnect.backend.repository.FarmerOrderRepository;
 import com.agriconnect.backend.repository.OrderRepository;
 import com.agriconnect.backend.repository.PaymentRepository;
 import com.agriconnect.backend.repository.RefundRepository;
+import com.agriconnect.backend.service.NotificationService;
 import com.agriconnect.backend.service.PaymentService;
 import com.agriconnect.backend.service.RazorpayGateway;
 import com.agriconnect.backend.service.RazorpaySignatureVerifier;
@@ -43,6 +45,7 @@ public class PaymentServiceImpl implements PaymentService {
     private final FarmerOrderRepository farmerOrderRepository;
     private final RazorpayGateway razorpayGateway;
     private final RazorpaySignatureVerifier signatureVerifier;
+    private final NotificationService notificationService;
     private final PaymentMapper paymentMapper;
 
     public PaymentServiceImpl(PaymentRepository paymentRepository,
@@ -51,6 +54,7 @@ public class PaymentServiceImpl implements PaymentService {
                               FarmerOrderRepository farmerOrderRepository,
                               RazorpayGateway razorpayGateway,
                               RazorpaySignatureVerifier signatureVerifier,
+                              NotificationService notificationService,
                               PaymentMapper paymentMapper) {
         this.paymentRepository = paymentRepository;
         this.refundRepository = refundRepository;
@@ -58,6 +62,7 @@ public class PaymentServiceImpl implements PaymentService {
         this.farmerOrderRepository = farmerOrderRepository;
         this.razorpayGateway = razorpayGateway;
         this.signatureVerifier = signatureVerifier;
+        this.notificationService = notificationService;
         this.paymentMapper = paymentMapper;
     }
 
@@ -132,8 +137,15 @@ public class PaymentServiceImpl implements PaymentService {
         payment.setFailureReason(null);
         payment.setPaidAt(Instant.now());
 
-        return paymentMapper.toResponse(
-                paymentRepository.saveAndFlush(payment), razorpayGateway.getPublicKeyId());
+        Payment saved = paymentRepository.saveAndFlush(payment);
+        notificationService.notify(
+                order.getUser(),
+                NotificationType.PAYMENT_SUCCESS,
+                "Payment Successful",
+                "Payment of INR " + saved.getAmount() + " for order " + order.getOrderNumber() + " succeeded.",
+                order.getId());
+
+        return paymentMapper.toResponse(saved, razorpayGateway.getPublicKeyId());
     }
 
     @Override
@@ -155,8 +167,15 @@ public class PaymentServiceImpl implements PaymentService {
         payment.setStatus(PaymentStatus.FAILED);
         payment.setFailureReason(request.failureReason().trim());
 
-        return paymentMapper.toResponse(
-                paymentRepository.saveAndFlush(payment), razorpayGateway.getPublicKeyId());
+        Payment saved = paymentRepository.saveAndFlush(payment);
+        notificationService.notify(
+                order.getUser(),
+                NotificationType.PAYMENT_FAILED,
+                "Payment Failed",
+                "Payment for order " + order.getOrderNumber() + " failed: " + saved.getFailureReason(),
+                order.getId());
+
+        return paymentMapper.toResponse(saved, razorpayGateway.getPublicKeyId());
     }
 
     @Override
@@ -216,7 +235,15 @@ public class PaymentServiceImpl implements PaymentService {
 
         payment.setStatus(PaymentStatus.SUCCESS);
         payment.setPaidAt(Instant.now());
-        return paymentMapper.toResponse(paymentRepository.saveAndFlush(payment), null);
+        Payment saved = paymentRepository.saveAndFlush(payment);
+        notificationService.notify(
+                order.getUser(),
+                NotificationType.PAYMENT_SUCCESS,
+                "COD Payment Collected",
+                "Cash on Delivery payment of INR " + saved.getAmount() + " for order "
+                        + order.getOrderNumber() + " has been collected.",
+                order.getId());
+        return paymentMapper.toResponse(saved, null);
     }
 
     @Override

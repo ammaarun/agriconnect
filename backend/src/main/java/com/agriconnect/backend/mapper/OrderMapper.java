@@ -5,6 +5,8 @@ import com.agriconnect.backend.dto.OrderItemResponse;
 import com.agriconnect.backend.dto.OrderResponse;
 import com.agriconnect.backend.dto.OrderStatusHistoryResponse;
 import com.agriconnect.backend.dto.OrderSummaryResponse;
+import com.agriconnect.backend.dto.OrderTrackingResponse;
+import com.agriconnect.backend.dto.ShipmentTrackingResponse;
 import com.agriconnect.backend.dto.ShippingAddressSnapshot;
 import com.agriconnect.backend.entity.FarmerOrder;
 import com.agriconnect.backend.entity.FarmerOrderStatusHistory;
@@ -65,6 +67,36 @@ public class OrderMapper {
         return toFarmerOrderResponse(farmerOrder, toShippingSnapshot(farmerOrder.getOrder()), history);
     }
 
+    public OrderTrackingResponse toTrackingResponse(Order order,
+                                                    List<FarmerOrder> farmerOrders,
+                                                    Map<UUID, List<FarmerOrderStatusHistory>> historyByFarmerOrder) {
+        ShippingAddressSnapshot shipping = toShippingSnapshot(order);
+        List<ShipmentTrackingResponse> shipments = farmerOrders.stream()
+                .map(fo -> new ShipmentTrackingResponse(
+                        fo.getId(),
+                        fo.getFarmer().getId(),
+                        fo.getFarmer().getFarmName(),
+                        fo.getStatus(),
+                        fo.getStatusReason(),
+                        fo.getDeliveredAt(),
+                        fo.getTotalAmount(),
+                        fo.getItems().stream().map(this::toItemResponse).toList(),
+                        toHistoryResponses(historyByFarmerOrder.getOrDefault(fo.getId(), List.of()))))
+                .toList();
+
+        return new OrderTrackingResponse(
+                order.getId(),
+                order.getOrderNumber(),
+                order.getStatus(),
+                order.getPaymentMethod(),
+                order.getTotalAmount(),
+                shipping,
+                order.getCreatedAt(),
+                order.getCancelledAt(),
+                order.getCancellationReason(),
+                shipments);
+    }
+
     private FarmerOrderResponse toFarmerOrderResponse(FarmerOrder fo,
                                                       ShippingAddressSnapshot shipping,
                                                       List<FarmerOrderStatusHistory> history) {
@@ -72,14 +104,7 @@ public class OrderMapper {
                 .map(this::toItemResponse)
                 .toList();
 
-        List<OrderStatusHistoryResponse> historyResponses = history.stream()
-                .map(h -> new OrderStatusHistoryResponse(
-                        h.getId(),
-                        h.getStatus(),
-                        h.getChangedBy() != null ? h.getChangedBy().getFullName() : "System",
-                        h.getNote(),
-                        h.getCreatedAt()))
-                .toList();
+        List<OrderStatusHistoryResponse> historyResponses = toHistoryResponses(history);
 
         return new FarmerOrderResponse(
                 fo.getId(),
@@ -99,6 +124,17 @@ public class OrderMapper {
                 historyResponses,
                 fo.getCreatedAt(),
                 fo.getUpdatedAt());
+    }
+
+    private List<OrderStatusHistoryResponse> toHistoryResponses(List<FarmerOrderStatusHistory> history) {
+        return history.stream()
+                .map(h -> new OrderStatusHistoryResponse(
+                        h.getId(),
+                        h.getStatus(),
+                        h.getChangedBy() != null ? h.getChangedBy().getFullName() : "System",
+                        h.getNote(),
+                        h.getCreatedAt()))
+                .toList();
     }
 
     private OrderItemResponse toItemResponse(OrderItem item) {

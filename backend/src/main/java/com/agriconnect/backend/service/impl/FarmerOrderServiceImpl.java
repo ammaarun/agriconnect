@@ -1,18 +1,20 @@
 package com.agriconnect.backend.service.impl;
 
+import com.agriconnect.backend.dto.CreateRefundRequest;
 import com.agriconnect.backend.dto.FarmerOrderResponse;
 import com.agriconnect.backend.dto.PageResponse;
 import com.agriconnect.backend.dto.UpdateFarmerOrderStatusRequest;
 import com.agriconnect.backend.entity.FarmerOrder;
 import com.agriconnect.backend.entity.FarmerOrderStatusHistory;
 import com.agriconnect.backend.entity.FarmerProfile;
-import com.agriconnect.backend.entity.InventoryTransaction;
 import com.agriconnect.backend.entity.Order;
-import com.agriconnect.backend.entity.OrderItem;
-import com.agriconnect.backend.entity.Product;
+import com.agriconnect.backend.entity.Payment;
+import com.agriconnect.backend.entity.Refund;
 import com.agriconnect.backend.enums.FarmerOrderStatus;
-import com.agriconnect.backend.enums.InventoryTransactionType;
+import com.agriconnect.backend.enums.NotificationType;
 import com.agriconnect.backend.enums.OrderStatus;
+import com.agriconnect.backend.enums.PaymentStatus;
+import com.agriconnect.backend.enums.RefundStatus;
 import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.InvalidStateException;
 import com.agriconnect.backend.exception.ResourceNotFoundException;
@@ -20,10 +22,13 @@ import com.agriconnect.backend.mapper.OrderMapper;
 import com.agriconnect.backend.repository.FarmerOrderRepository;
 import com.agriconnect.backend.repository.FarmerOrderStatusHistoryRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
-import com.agriconnect.backend.repository.InventoryTransactionRepository;
 import com.agriconnect.backend.repository.OrderRepository;
-import com.agriconnect.backend.repository.ProductRepository;
+import com.agriconnect.backend.repository.PaymentRepository;
+import com.agriconnect.backend.repository.RefundRepository;
 import com.agriconnect.backend.service.FarmerOrderService;
+import com.agriconnect.backend.service.NotificationService;
+import com.agriconnect.backend.service.PaymentService;
+import com.agriconnect.backend.service.StockRestorationService;
 import com.agriconnect.backend.util.PaginationUtil;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -33,13 +38,11 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
@@ -70,23 +73,32 @@ public class FarmerOrderServiceImpl implements FarmerOrderService {
     private final FarmerOrderStatusHistoryRepository statusHistoryRepository;
     private final FarmerProfileRepository farmerProfileRepository;
     private final OrderRepository orderRepository;
-    private final ProductRepository productRepository;
-    private final InventoryTransactionRepository inventoryTransactionRepository;
+    private final PaymentRepository paymentRepository;
+    private final RefundRepository refundRepository;
+    private final StockRestorationService stockRestorationService;
+    private final PaymentService paymentService;
+    private final NotificationService notificationService;
     private final OrderMapper orderMapper;
 
     public FarmerOrderServiceImpl(FarmerOrderRepository farmerOrderRepository,
                                   FarmerOrderStatusHistoryRepository statusHistoryRepository,
                                   FarmerProfileRepository farmerProfileRepository,
                                   OrderRepository orderRepository,
-                                  ProductRepository productRepository,
-                                  InventoryTransactionRepository inventoryTransactionRepository,
+                                  PaymentRepository paymentRepository,
+                                  RefundRepository refundRepository,
+                                  StockRestorationService stockRestorationService,
+                                  PaymentService paymentService,
+                                  NotificationService notificationService,
                                   OrderMapper orderMapper) {
         this.farmerOrderRepository = farmerOrderRepository;
         this.statusHistoryRepository = statusHistoryRepository;
         this.farmerProfileRepository = farmerProfileRepository;
         this.orderRepository = orderRepository;
-        this.productRepository = productRepository;
-        this.inventoryTransactionRepository = inventoryTransactionRepository;
+        this.paymentRepository = paymentRepository;
+        this.refundRepository = refundRepository;
+        this.stockRestorationService = stockRestorationService;
+        this.paymentService = paymentService;
+        this.notificationService = notificationService;
         this.orderMapper = orderMapper;
     }
 
@@ -147,7 +159,10 @@ public class FarmerOrderServiceImpl implements FarmerOrderService {
                 throw new BadRequestException("A reason note is required when rejecting an order");
             }
             farmerOrder.setStatusReason(note);
-            restoreStockOnRejection(farmerOrder, farmer);
+            stockRestorationService.restoreFarmerOrderStock(
+                    farmerOrder, farmer.getUser(),
+                    "Farmer rejected order " + farmerOrder.getOrder().getOrderNumber());
+            refundShipmentIfPaid(farmerOrder, note);
         }
 
         if (target == FarmerOrderStatus.DELIVERED) {
@@ -165,43 +180,51 @@ public class FarmerOrderServiceImpl implements FarmerOrderService {
         statusHistoryRepository.saveAndFlush(entry);
 
         syncParentOrderStatus(saved.getOrder());
+        notifyConsumerOnStatusChange(saved, target);
 
         List<FarmerOrderStatusHistory> history =
                 statusHistoryRepository.findByFarmerOrderIdOrderByCreatedAtAsc(saved.getId());
         return orderMapper.toFarmerOrderResponse(saved, history);
     }
 
-    private void restoreStockOnRejection(FarmerOrder farmerOrder, FarmerProfile farmer) {
-        List<OrderItem> items = farmerOrder.getItems();
-        if (items.isEmpty()) {
+    private void refundShipmentIfPaid(FarmerOrder farmerOrder, String reason) {
+        Payment paid = paymentRepository
+                .findFirstByOrderIdAndStatusOrderByCreatedAtDesc(
+                        farmerOrder.getOrder().getId(), PaymentStatus.SUCCESS)
+                .orElse(null);
+        if (paid == null) {
             return;
         }
-        List<UUID> sortedProductIds = items.stream()
-                .map(i -> i.getProduct().getId())
-                .distinct()
-                .sorted()
-                .toList();
-        Map<UUID, Product> lockedProducts = productRepository.findAllByIdInForUpdate(sortedProductIds).stream()
-                .collect(Collectors.toMap(Product::getId, Function.identity()));
 
-        List<InventoryTransaction> restorations = new ArrayList<>();
-        for (OrderItem item : items) {
-            Product product = lockedProducts.get(item.getProduct().getId());
-            BigDecimal restoredQty = product.getAvailableQuantity().add(item.getQuantity());
-            product.setAvailableQuantity(restoredQty);
-            productRepository.save(product);
+        BigDecimal alreadyRefunded = refundRepository
+                .findByPaymentIdAndStatusIn(paid.getId(), List.of(RefundStatus.PENDING, RefundStatus.PROCESSED))
+                .stream()
+                .map(Refund::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-            InventoryTransaction tx = new InventoryTransaction();
-            tx.setProduct(product);
-            tx.setFarmerOrder(farmerOrder);
-            tx.setType(InventoryTransactionType.CANCELLATION_RESTORE);
-            tx.setQuantityChange(item.getQuantity());
-            tx.setQuantityAfter(restoredQty);
-            tx.setNote("Farmer rejected order " + farmerOrder.getOrder().getOrderNumber());
-            tx.setCreatedBy(farmer.getUser());
-            restorations.add(tx);
+        BigDecimal remaining = paid.getAmount().subtract(alreadyRefunded);
+        BigDecimal refundAmount = farmerOrder.getTotalAmount().min(remaining);
+        if (refundAmount.compareTo(BigDecimal.ZERO) > 0) {
+            paymentService.refundPayment(
+                    paid.getId(),
+                    new CreateRefundRequest(farmerOrder.getId(), refundAmount, "Farmer rejected shipment: " + reason));
         }
-        inventoryTransactionRepository.saveAll(restorations);
+    }
+
+    private void notifyConsumerOnStatusChange(FarmerOrder fo, FarmerOrderStatus target) {
+        NotificationType type = switch (target) {
+            case CONFIRMED -> NotificationType.ORDER_CONFIRMED;
+            case SHIPPED, OUT_FOR_DELIVERY -> NotificationType.ORDER_SHIPPED;
+            case REJECTED, CANCELLED -> NotificationType.ORDER_CANCELLED;
+            default -> NotificationType.GENERAL;
+        };
+        notificationService.notify(
+                fo.getOrder().getUser(),
+                type,
+                "Shipment " + target.name().replace('_', ' '),
+                fo.getFarmer().getFarmName() + " updated order "
+                        + fo.getOrder().getOrderNumber() + " to " + target + ".",
+                fo.getOrder().getId());
     }
 
     private void syncParentOrderStatus(Order order) {

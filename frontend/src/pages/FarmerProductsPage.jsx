@@ -1,0 +1,447 @@
+import { useCallback, useEffect, useState } from 'react';
+import apiClient, { extractApiError, formatCurrency, resolveImageUrl } from '../api/client';
+import FormField from '../components/FormField';
+import StatusBadge from '../components/StatusBadge';
+
+const EMPTY_PRODUCT = {
+  categoryId: '',
+  name: '',
+  description: '',
+  price: '',
+  unit: 'KG',
+  availableQuantity: '0',
+  harvestDate: '',
+  expiryDate: '',
+  farmingType: 'ORGANIC',
+  location: '',
+};
+
+export default function FarmerProductsPage() {
+  const [products, setProducts] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [form, setForm] = useState(EMPTY_PRODUCT);
+  const [editingId, setEditingId] = useState(null);
+  const [stockEdit, setStockEdit] = useState({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' });
+  const [imagePanel, setImagePanel] = useState({ productId: null, images: [] });
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [isPrimaryImage, setIsPrimaryImage] = useState(true);
+
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
+
+  const loadData = useCallback(async () => {
+    try {
+      const [prodRes, catRes] = await Promise.all([
+        apiClient.get('/farmer/products', { params: { page: 0, size: 50 } }),
+        apiClient.get('/categories'),
+      ]);
+      setProducts(prodRes.data?.content || []);
+      const cats = catRes.data || [];
+      setCategories(cats);
+      setForm((prev) => ({ ...prev, categoryId: prev.categoryId || cats[0]?.id || '' }));
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not load products.').message);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleSaveProduct = async (e) => {
+    e.preventDefault();
+    setStatusMsg('');
+    setErrorMsg('');
+    setFieldErrors({});
+    try {
+      const basePayload = {
+        categoryId: form.categoryId,
+        name: form.name.trim(),
+        description: form.description.trim(),
+        price: Number(form.price),
+        unit: form.unit,
+        harvestDate: form.harvestDate || null,
+        expiryDate: form.expiryDate || null,
+        farmingType: form.farmingType,
+        location: form.location.trim(),
+      };
+
+      if (editingId) {
+        await apiClient.put(`/farmer/products/${editingId}`, basePayload);
+        setStatusMsg('Product updated.');
+      } else {
+        await apiClient.post('/farmer/products', {
+          ...basePayload,
+          availableQuantity: Number(form.availableQuantity),
+        });
+        setStatusMsg('Product created with PENDING admin approval.');
+      }
+
+      setEditingId(null);
+      setForm((prev) => ({ ...EMPTY_PRODUCT, categoryId: categories[0]?.id || prev.categoryId }));
+      loadData();
+    } catch (err) {
+      const parsed = extractApiError(err, 'Could not save product.');
+      setErrorMsg(parsed.message);
+      setFieldErrors(parsed.fieldErrors);
+    }
+  };
+
+  const startEdit = (product) => {
+    setEditingId(product.id);
+    setForm({
+      categoryId: product.categoryId,
+      name: product.name,
+      description: product.description || '',
+      price: String(product.price),
+      unit: product.unit,
+      availableQuantity: String(product.availableQuantity),
+      harvestDate: product.harvestDate || '',
+      expiryDate: product.expiryDate || '',
+      farmingType: product.farmingType || 'ORGANIC',
+      location: product.location || '',
+    });
+  };
+
+  const handleSoftDelete = async (productId) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiClient.delete(`/farmer/products/${productId}`);
+      setStatusMsg('Product deactivated (soft deleted).');
+      loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not delete product.').message);
+    }
+  };
+
+  const handleAdjustStock = async (e) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiClient.patch(`/farmer/products/${stockEdit.productId}/stock`, {
+        type: stockEdit.type,
+        quantityChange: Number(stockEdit.quantityChange),
+        note: stockEdit.note.trim(),
+      });
+      setStockEdit({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' });
+      setStatusMsg('Stock updated.');
+      loadData();
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not update stock.').message);
+    }
+  };
+
+  const openImages = async (productId) => {
+    try {
+      const { data } = await apiClient.get(`/farmer/products/${productId}/images`);
+      setImagePanel({ productId, images: data || [] });
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not load product images.').message);
+    }
+  };
+
+  const handleUploadImage = async (e) => {
+    e.preventDefault();
+    if (!selectedFile || !imagePanel.productId) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+      await apiClient.post(
+        `/farmer/products/${imagePanel.productId}/images?primary=${isPrimaryImage}`,
+        formData,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      );
+      setSelectedFile(null);
+      setStatusMsg('Image uploaded.');
+      openImages(imagePanel.productId);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Image upload failed (only PNG/JPG/WEBP under 5MB allowed).').message);
+    }
+  };
+
+  const handleDeleteImage = async (productId, imageId) => {
+    try {
+      await apiClient.delete(`/farmer/products/${productId}/images/${imageId}`);
+      openImages(productId);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not delete image.').message);
+    }
+  };
+
+  return (
+    <div className="form-stack" style={{ gap: '1.5rem' }}>
+      <h1>My Farm Products</h1>
+
+      {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
+      {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      <section className="card">
+        <h2>{editingId ? 'Edit Product' : 'Add New Product'}</h2>
+        <form onSubmit={handleSaveProduct} className="form-stack">
+          <div className="grid-2">
+            <FormField
+              label="Category"
+              name="categoryId"
+              as="select"
+              value={form.categoryId}
+              onChange={(e) => setForm((p) => ({ ...p, categoryId: e.target.value }))}
+              error={fieldErrors.categoryId}
+              required
+            >
+              {categories.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </FormField>
+            <FormField
+              label="Product Name"
+              name="name"
+              value={form.name}
+              onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+              error={fieldErrors.name}
+              required
+            />
+          </div>
+
+          <FormField
+            label="Description"
+            name="description"
+            as="textarea"
+            value={form.description}
+            onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+            error={fieldErrors.description}
+          />
+
+          <div className="grid-4">
+            <FormField
+              label="Price (INR)"
+              name="price"
+              type="number"
+              step="0.01"
+              min="0.01"
+              value={form.price}
+              onChange={(e) => setForm((p) => ({ ...p, price: e.target.value }))}
+              error={fieldErrors.price}
+              required
+            />
+            <FormField
+              label="Unit"
+              name="unit"
+              as="select"
+              value={form.unit}
+              onChange={(e) => setForm((p) => ({ ...p, unit: e.target.value }))}
+            >
+              <option value="KG">KG</option>
+              <option value="GRAM">GRAM</option>
+              <option value="LITRE">LITRE</option>
+              <option value="PACKET">PACKET</option>
+              <option value="PIECE">PIECE</option>
+            </FormField>
+            {!editingId && (
+              <FormField
+                label="Initial Stock"
+                name="availableQuantity"
+                type="number"
+                step="0.01"
+                min="0"
+                value={form.availableQuantity}
+                onChange={(e) => setForm((p) => ({ ...p, availableQuantity: e.target.value }))}
+                error={fieldErrors.availableQuantity}
+                required
+              />
+            )}
+            <FormField
+              label="Farming Type"
+              name="farmingType"
+              as="select"
+              value={form.farmingType}
+              onChange={(e) => setForm((p) => ({ ...p, farmingType: e.target.value }))}
+            >
+              <option value="ORGANIC">ORGANIC</option>
+              <option value="CONVENTIONAL">CONVENTIONAL</option>
+            </FormField>
+          </div>
+
+          <div className="grid-3">
+            <FormField
+              label="Harvest Date"
+              name="harvestDate"
+              type="date"
+              value={form.harvestDate}
+              onChange={(e) => setForm((p) => ({ ...p, harvestDate: e.target.value }))}
+              error={fieldErrors.harvestDate}
+            />
+            <FormField
+              label="Expiry Date"
+              name="expiryDate"
+              type="date"
+              value={form.expiryDate}
+              onChange={(e) => setForm((p) => ({ ...p, expiryDate: e.target.value }))}
+              hint="Required for perishable categories like Dairy"
+              error={fieldErrors.expiryDate}
+            />
+            <FormField
+              label="Origin Location"
+              name="location"
+              value={form.location}
+              onChange={(e) => setForm((p) => ({ ...p, location: e.target.value }))}
+            />
+          </div>
+
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <button type="submit" className="btn btn-primary">
+              {editingId ? 'Save Changes' : 'Create Product'}
+            </button>
+            {editingId && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setEditingId(null);
+                  setForm({ ...EMPTY_PRODUCT, categoryId: categories[0]?.id || '' });
+                }}
+              >
+                Cancel Edit
+              </button>
+            )}
+          </div>
+        </form>
+      </section>
+
+      {stockEdit.productId && (
+        <section className="card">
+          <h2>Adjust Stock</h2>
+          <form onSubmit={handleAdjustStock} className="form-stack">
+            <div className="grid-3">
+              <FormField
+                label="Type"
+                name="type"
+                as="select"
+                value={stockEdit.type}
+                onChange={(e) => setStockEdit((p) => ({ ...p, type: e.target.value }))}
+              >
+                <option value="RESTOCK">RESTOCK (+)</option>
+                <option value="ADJUSTMENT">ADJUSTMENT (+/-)</option>
+              </FormField>
+              <FormField
+                label="Quantity Change"
+                name="quantityChange"
+                type="number"
+                step="0.01"
+                value={stockEdit.quantityChange}
+                onChange={(e) => setStockEdit((p) => ({ ...p, quantityChange: e.target.value }))}
+                required
+              />
+              <FormField
+                label="Note"
+                name="note"
+                value={stockEdit.note}
+                onChange={(e) => setStockEdit((p) => ({ ...p, note: e.target.value }))}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <button type="submit" className="btn btn-primary">Apply Stock Update</button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setStockEdit({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' })}
+              >
+                Close
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {imagePanel.productId && (
+        <section className="card">
+          <div className="card-header">
+            <h2 style={{ margin: 0 }}>Product Images</h2>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setImagePanel({ productId: null, images: [] })}>
+              Close
+            </button>
+          </div>
+          <form onSubmit={handleUploadImage} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '1rem' }}>
+            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setSelectedFile(e.target.files?.[0] || null)} required />
+            <label style={{ fontSize: '0.88rem', fontWeight: 600 }}>
+              <input type="checkbox" checked={isPrimaryImage} onChange={(e) => setIsPrimaryImage(e.target.checked)} /> Set as primary image
+            </label>
+            <button type="submit" className="btn btn-primary btn-sm">Upload Image</button>
+          </form>
+          <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+            {imagePanel.images.map((img) => (
+              <div key={img.id} className="card" style={{ padding: '0.5rem', width: '160px' }}>
+                <img src={resolveImageUrl(img.imageUrl)} alt="Product" style={{ width: '100%', height: '100px', objectFit: 'cover' }} />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.4rem' }}>
+                  {img.primary ? <span className="badge badge-green">Primary</span> : <span />}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => handleDeleteImage(imagePanel.productId, img.id)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="card table-container">
+        <h2 id="farmer-products-list">Product Inventory ({products.length})</h2>
+        <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="farmer-products-list">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Category</th>
+                <th scope="col">Price</th>
+                <th scope="col">Stock</th>
+                <th scope="col">Approval</th>
+                <th scope="col">Active</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {products.map((p) => (
+                <tr key={p.id}>
+                  <th scope="row" data-label="Name">{p.name}</th>
+                  <td data-label="Category">{p.categoryName}</td>
+                  <td data-label="Price">{formatCurrency(p.price)} / {p.unit}</td>
+                  <td data-label="Stock">{p.availableQuantity}</td>
+                  <td data-label="Approval"><StatusBadge status={p.approvalStatus} /></td>
+                  <td data-label="Active">{p.active ? 'Yes' : 'No'}</td>
+                  <td data-label="Actions">
+                    <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-outline btn-sm" onClick={() => startEdit(p)}>Edit</button>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => setStockEdit({ productId: p.id, type: 'RESTOCK', quantityChange: '10', note: '' })}
+                      >
+                        Stock
+                      </button>
+                      <button type="button" className="btn btn-outline btn-sm" onClick={() => openImages(p.id)}>Images</button>
+                      {p.active && (
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => handleSoftDelete(p.id)}>
+                          Deactivate
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

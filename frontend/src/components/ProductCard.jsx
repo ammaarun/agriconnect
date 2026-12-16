@@ -1,0 +1,78 @@
+import { Link } from 'react-router-dom';
+import { formatCurrency, resolveImageUrl } from '../api/client';
+import StatusBadge from './StatusBadge';
+
+export default function ProductCard({ product, onAddToCart, onAddToWishlist, isConsumer }) {
+  const imageSrc = resolveImageUrl(product.primaryImageUrl);
+  const purchasable = product.stockStatus !== 'OUT_OF_STOCK';
+
+  return (
+    <article className="product-card">
+      <Link to={`/products/${product.id}`} style={{ textDecoration: 'none' }}>
+        {imageSrc ? (
+          <img className="product-thumb" src={imageSrc} alt={product.name} loading="lazy" />
+        ) : (
+          <div className="product-placeholder">{product.categoryName || 'Fresh Produce'}</div>
+        )}
+      </Link>
+
+      <div className="product-body">
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <span className="badge badge-neutral">{product.categoryName}</span>
+          <StatusBadge status={product.stockStatus} />
+        </div>
+
+        <h3 style={{ marginBlock: '0.25rem 0', fontSize: '1.05rem' }}>
+          <Link to={`/products/${product.id}`} style={{ textDecoration: 'none', color: 'inherit' }}>
+            {product.name}
+          </Link>
+        </h3>
+
+        <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--color-text-muted)' }}>
+          {product.farmName} &middot; {product.farmerCity}, {product.farmerState}
+        </p>
+
+        {product.organicVerified && (
+          <div>
+            <span className="badge badge-green">Organic Verified</span>
+          </div>
+        )}
+
+        <div style={{ marginTop: 'auto', paddingTop: '0.5rem' }}>
+          <div className="product-price">
+            {formatCurrency(product.price)}{' '}
+            <span style={{ fontSize: '0.8rem', fontWeight: 500, color: 'var(--color-text-muted)' }}>
+              / {product.unit}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', gap: '0.45rem', marginTop: '0.65rem', flexWrap: 'wrap' }}>
+            <Link to={`/products/${product.id}`} className="btn btn-outline btn-sm" style={{ flex: 1 }}>
+              View
+            </Link>
+            {isConsumer && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!purchasable}
+                  onClick={() => onAddToCart(product.id)}
+                >
+                  + Cart
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-label={`Save ${product.name} to wishlist`}
+                  onClick={() => onAddToWishlist(product.id)}
+                >
+                  Save
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+}

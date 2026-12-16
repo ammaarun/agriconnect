@@ -26,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -146,16 +147,22 @@ class PublicProductApiTests {
                 .andExpect(jsonPath("$.totalElements").value(1))
                 .andExpect(jsonPath("$.content[0].name").value("Foxtail Millet"));
 
-        // Category ID + price range + sort ascending
-        mockMvc.perform(get("/api/products")
+        // Price range + farmingType + sort ascending (resilient to existing catalog records)
+        String filteredBody = mockMvc.perform(get("/api/products")
                         .param("minPrice", "100")
                         .param("maxPrice", "400")
                         .param("farmingType", "ORGANIC")
+                        .param("size", "50")
                         .param("sortBy", "price")
                         .param("sortDir", "asc"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.content[0].name").value("Foxtail Millet"))
-                .andExpect(jsonPath("$.content[1].name").value("Alphonso Mango"));
+                .andExpect(jsonPath("$.content[*].name", hasItem("Foxtail Millet")))
+                .andExpect(jsonPath("$.content[*].name", hasItem("Alphonso Mango")))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(filteredBody.indexOf("Foxtail Millet"))
+                .isLessThan(filteredBody.indexOf("Alphonso Mango"));
 
         // Category ID filter
         mockMvc.perform(get("/api/products").param("categoryId", fruits.getId().toString()))

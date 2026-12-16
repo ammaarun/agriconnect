@@ -3,7 +3,7 @@ export default function StatusBadge({ status }) {
   let variant = 'badge-neutral';
 
   if (
-    ['APPROVED', 'DELIVERED', 'PAID', 'SUCCEEDED', 'IN_STOCK', 'VISIBLE', 'RESOLVED', 'ACTIVE', 'CONFIRMED'].includes(
+    ['APPROVED', 'DELIVERED', 'PAID', 'SUCCESS', 'SUCCEEDED', 'IN_STOCK', 'VISIBLE', 'RESOLVED', 'ACTIVE', 'CONFIRMED'].includes(
       normalized
     )
   ) {

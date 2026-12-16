@@ -4,7 +4,7 @@ export const TOKEN_STORAGE_KEY = 'agriconnect_access_token';
 export const USER_STORAGE_KEY = 'agriconnect_user';
 
 const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: import.meta?.env?.VITE_API_BASE_URL || '/api',
   headers: {
     'Content-Type': 'application/json',
   },

@@ -200,7 +200,7 @@ export default function AdminMonitoringPage() {
                     <td data-label="Amount">{formatCurrency(p.amount)}</td>
                     <td data-label="Status"><StatusBadge status={p.status} /></td>
                     <td data-label="Action">
-                      {p.paymentMethod === 'COD' && p.status === 'INITIATED' && (
+                      {p.paymentMethod === 'COD' && p.status === 'PENDING' && (
                         <button type="button" className="btn btn-primary btn-sm" onClick={() => markCodCollected(p.id)}>
                           Mark Collected
                         </button>

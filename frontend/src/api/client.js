@@ -50,12 +50,17 @@ export function extractApiError(error, fallback = 'Something went wrong. Please 
   return { message: error?.message || fallback, fieldErrors: {} };
 }
 
-export function resolveImageUrl(imageUrl) {
+export function resolveImageUrl(imageUrl, apiBase = import.meta?.env?.VITE_API_BASE_URL || '/api') {
   if (!imageUrl) return '';
-  if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://') || imageUrl.startsWith('/')) {
+  if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
     return imageUrl;
   }
-  return `/${imageUrl}`;
+  const normalized = imageUrl.startsWith('/') ? imageUrl : `/${imageUrl}`;
+  if (apiBase.startsWith('http://') || apiBase.startsWith('https://')) {
+    const origin = apiBase.replace(/\/api\/?$/, '');
+    return `${origin}${normalized}`;
+  }
+  return normalized;
 }
 
 export function formatCurrency(amount) {

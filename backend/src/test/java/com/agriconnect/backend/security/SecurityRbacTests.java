@@ -46,6 +46,7 @@ class SecurityRbacTests {
 
     @Test
     void publicCatalogEndpointsRemainOpenWithoutToken() throws Exception {
+        mockMvc.perform(get("/api/health")).andExpect(status().isOk());
         mockMvc.perform(get("/api/categories")).andExpect(status().isOk());
         mockMvc.perform(get("/api/products")).andExpect(status().isOk());
     }

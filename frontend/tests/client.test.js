@@ -22,11 +22,15 @@ test('extractApiError falls back cleanly on network errors', () => {
   assert.deepEqual(parsed.fieldErrors, {});
 });
 
-test('resolveImageUrl normalizes relative and absolute paths', () => {
+test('resolveImageUrl normalizes relative, absolute, and cross-origin API paths', () => {
   assert.equal(resolveImageUrl(''), '');
   assert.equal(resolveImageUrl('https://cdn.example.com/a.jpg'), 'https://cdn.example.com/a.jpg');
   assert.equal(resolveImageUrl('/api/product-images/abc.png'), '/api/product-images/abc.png');
   assert.equal(resolveImageUrl('api/product-images/abc.png'), '/api/product-images/abc.png');
+  assert.equal(
+    resolveImageUrl('/api/product-images/abc.png', 'https://api.agriconnect.example/api'),
+    'https://api.agriconnect.example/api/product-images/abc.png'
+  );
 });
 
 test('formatCurrency formats INR amounts reliably', () => {

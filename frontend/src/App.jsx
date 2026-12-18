@@ -17,11 +17,13 @@ import CheckoutPage from './pages/CheckoutPage';
 import ConsumerOrdersPage from './pages/ConsumerOrdersPage';
 import OrderTrackingPage from './pages/OrderTrackingPage';
 import ConsumerProfilePage from './pages/ConsumerProfilePage';
+import ConsumerAssistantPage from './pages/ConsumerAssistantPage';
 
 import FarmerDashboardPage from './pages/FarmerDashboardPage';
 import FarmerProfilePage from './pages/FarmerProfilePage';
 import FarmerProductsPage from './pages/FarmerProductsPage';
 import FarmerOrdersPage from './pages/FarmerOrdersPage';
+import FarmerMarketingPage from './pages/FarmerMarketingPage';
 
 import AdminDashboardPage from './pages/AdminDashboardPage';
 import AdminApprovalsPage from './pages/AdminApprovalsPage';
@@ -51,6 +53,7 @@ export default function App() {
                 <Route path="/consumer/checkout" element={<CheckoutPage />} />
                 <Route path="/consumer/orders" element={<ConsumerOrdersPage />} />
                 <Route path="/consumer/orders/:id" element={<OrderTrackingPage />} />
+                <Route path="/consumer/assistant" element={<ConsumerAssistantPage />} />
                 <Route path="/consumer/profile" element={<ConsumerProfilePage />} />
               </Route>
 
@@ -59,6 +62,7 @@ export default function App() {
                 <Route path="/farmer/profile" element={<FarmerProfilePage />} />
                 <Route path="/farmer/products" element={<FarmerProductsPage />} />
                 <Route path="/farmer/orders" element={<FarmerOrdersPage />} />
+                <Route path="/farmer/marketing" element={<FarmerMarketingPage />} />
               </Route>
 
               <Route element={<ProtectedRoute allowedRoles={['ADMIN']} />}>

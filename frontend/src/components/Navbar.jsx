@@ -71,6 +71,9 @@ export default function Navbar() {
           <NavLink to="/consumer/orders" className="nav-link" onClick={onClick}>
             Orders
           </NavLink>
+          <NavLink to="/consumer/assistant" className="nav-link" onClick={onClick}>
+            Assistant
+          </NavLink>
           <NavLink to="/consumer/profile" className="nav-link" onClick={onClick}>
             Profile
           </NavLink>
@@ -87,6 +90,9 @@ export default function Navbar() {
           </NavLink>
           <NavLink to="/farmer/orders" className="nav-link" onClick={onClick}>
             Farm Orders
+          </NavLink>
+          <NavLink to="/farmer/marketing" className="nav-link" onClick={onClick}>
+            Marketing AI
           </NavLink>
           <NavLink to="/farmer/profile" className="nav-link" onClick={onClick}>
             Farm Profile

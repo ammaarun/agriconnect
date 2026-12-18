@@ -72,6 +72,7 @@ public class SecurityConfig {
                         session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/api/auth/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/health").permitAll()
                         .requestMatchers("/error").permitAll()
                         // Public browsing: anyone may READ categories, products and product images (only GET requests)
                         .requestMatchers(HttpMethod.GET, "/api/categories/**").permitAll()

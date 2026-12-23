@@ -3,8 +3,11 @@ import axios from 'axios';
 export const TOKEN_STORAGE_KEY = 'agriconnect_access_token';
 export const USER_STORAGE_KEY = 'agriconnect_user';
 
+const DEFAULT_API_BASE =
+  (import.meta.env ? import.meta.env.VITE_API_BASE_URL : undefined) || '/api';
+
 const apiClient = axios.create({
-  baseURL: import.meta?.env?.VITE_API_BASE_URL || '/api',
+  baseURL: DEFAULT_API_BASE,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -50,7 +53,7 @@ export function extractApiError(error, fallback = 'Something went wrong. Please 
   return { message: error?.message || fallback, fieldErrors: {} };
 }
 
-export function resolveImageUrl(imageUrl, apiBase = import.meta?.env?.VITE_API_BASE_URL || '/api') {
+export function resolveImageUrl(imageUrl, apiBase = DEFAULT_API_BASE) {
   if (!imageUrl) return '';
   if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
     return imageUrl;

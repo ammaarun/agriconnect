@@ -224,24 +224,34 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
     private Optional<MekoContextLink> resolveConsumerLink(User consumer) {
         Optional<MekoContextLink> existing = contextLinkRepository.findByUserIdAndContextScope(
                 consumer.getId(), MekoContextScope.CONSUMER_ASSISTANT);
+        if (!configuredConsumerDatapackId.isBlank()) {
+            if (existing.isPresent()) {
+                MekoContextLink link = existing.get();
+                if (!configuredConsumerDatapackId.equals(link.getDatapackId())) {
+                    link.setDatapackId(configuredConsumerDatapackId);
+                    link.setDatapackName(configuredDatapackLabel("agriconnect-consumer", configuredConsumerDatapackId));
+                    return Optional.of(contextLinkRepository.saveAndFlush(link));
+                }
+                return existing;
+            }
+            MekoContextLink link = new MekoContextLink();
+            link.setUser(consumer);
+            link.setContextScope(MekoContextScope.CONSUMER_ASSISTANT);
+            link.setDatapackId(configuredConsumerDatapackId);
+            link.setDatapackName(configuredDatapackLabel("agriconnect-consumer", configuredConsumerDatapackId));
+            return Optional.of(contextLinkRepository.saveAndFlush(link));
+        }
         if (existing.isPresent()) {
             return existing;
         }
         try {
-            MekoGateway.MekoDatapackInfo info;
-            if (!configuredConsumerDatapackId.isBlank()) {
-                info = new MekoGateway.MekoDatapackInfo(
-                        configuredConsumerDatapackId,
-                        "agriconnect-consumer-c5b07f35");
-            } else {
-                if (!mekoGateway.isConfigured()) {
-                    return Optional.empty();
-                }
-                String shortId = consumer.getId().toString().substring(0, 8);
-                info = mekoGateway.ensureDatapack("agriconnect-consumer-" + shortId);
-                if (info == null || info.id() == null || info.id().isBlank()) {
-                    return Optional.empty();
-                }
+            if (!mekoGateway.isConfigured()) {
+                return Optional.empty();
+            }
+            String shortId = consumer.getId().toString().substring(0, 8);
+            MekoGateway.MekoDatapackInfo info = mekoGateway.ensureDatapack("agriconnect-consumer-" + shortId);
+            if (info == null || info.id() == null || info.id().isBlank()) {
+                return Optional.empty();
             }
 
             MekoContextLink link = new MekoContextLink();
@@ -254,6 +264,10 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
             log.warn("Meko consumer datapack lookup fallback: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    private String configuredDatapackLabel(String prefix, String datapackId) {
+        return datapackId.length() >= 8 ? prefix + "-" + datapackId.substring(0, 8) : prefix + "-configured";
     }
 
     private List<PublicProductSummaryResponse> findRecommendedProducts(String prompt, List<String> contextTexts) {

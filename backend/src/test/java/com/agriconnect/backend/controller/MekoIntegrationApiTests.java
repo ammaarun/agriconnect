@@ -3,6 +3,7 @@ package com.agriconnect.backend.controller;
 import com.agriconnect.backend.entity.Category;
 import com.agriconnect.backend.entity.ConsumerProfile;
 import com.agriconnect.backend.entity.FarmerProfile;
+import com.agriconnect.backend.entity.MekoContextLink;
 import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.entity.User;
 import com.agriconnect.backend.entity.Wishlist;
@@ -10,16 +11,29 @@ import com.agriconnect.backend.entity.WishlistItem;
 import com.agriconnect.backend.enums.ApprovalStatus;
 import com.agriconnect.backend.enums.FarmingType;
 import com.agriconnect.backend.enums.MeasurementUnit;
+import com.agriconnect.backend.enums.MekoContextScope;
 import com.agriconnect.backend.enums.Role;
 import com.agriconnect.backend.exception.InvalidStateException;
+import com.agriconnect.backend.mapper.PublicProductMapper;
 import com.agriconnect.backend.repository.CategoryRepository;
 import com.agriconnect.backend.repository.ConsumerProfileRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
+import com.agriconnect.backend.repository.MarketingCampaignRepository;
+import com.agriconnect.backend.repository.MekoContextLinkRepository;
+import com.agriconnect.backend.repository.OrderItemRepository;
+import com.agriconnect.backend.repository.ProductImageRepository;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.UserRepository;
 import com.agriconnect.backend.repository.WishlistItemRepository;
 import com.agriconnect.backend.repository.WishlistRepository;
+import com.agriconnect.backend.service.DemandAggregationService;
 import com.agriconnect.backend.service.MekoGateway;
+import com.agriconnect.backend.service.PiiSanitizerService;
+import com.agriconnect.backend.service.impl.AgenticMarketingServiceImpl;
+import com.agriconnect.backend.service.impl.ConsumerAssistantServiceImpl;
+import com.agriconnect.backend.service.impl.GeminiAdvisoryClient;
+import com.agriconnect.backend.dto.AssistantQueryRequest;
+import com.agriconnect.backend.dto.CreateCampaignRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,12 +55,15 @@ import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
@@ -82,6 +99,22 @@ class MekoIntegrationApiTests {
     private WishlistRepository wishlistRepository;
     @Autowired
     private WishlistItemRepository wishlistItemRepository;
+    @Autowired
+    private MekoContextLinkRepository contextLinkRepository;
+    @Autowired
+    private MarketingCampaignRepository campaignRepository;
+    @Autowired
+    private OrderItemRepository orderItemRepository;
+    @Autowired
+    private ProductImageRepository productImageRepository;
+    @Autowired
+    private PublicProductMapper publicProductMapper;
+    @Autowired
+    private PiiSanitizerService piiSanitizerService;
+    @Autowired
+    private DemandAggregationService demandAggregationService;
+    @Autowired
+    private GeminiAdvisoryClient geminiClient;
 
     @MockitoBean
     private MekoGateway mekoGateway;
@@ -330,6 +363,7 @@ class MekoIntegrationApiTests {
         mockMvc.perform(post("/api/admin/context-bridge/publish").with(jwtFor(adminUser)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.piiCheckPassed").value(true))
+                .andExpect(jsonPath("$.publishSucceeded").value(true))
                 .andExpect(jsonPath("$.kbUploadStatus").value("INDEXING"))
                 .andExpect(jsonPath("$.sanitizedMarkdownBrief", not(containsString(consumerUser.getEmail()))));
 
@@ -338,6 +372,32 @@ class MekoIntegrationApiTests {
                 .andExpect(jsonPath("$.privacyFiltered").value(true))
                 .andExpect(jsonPath("$.mekoKnowledgeBaseHits[0]", containsString("High organic fruit wishlist interest")))
                 .andExpect(jsonPath("$.lowStockAlerts[0]", containsString("Badami Organic Mango")));
+    }
+
+    @Test
+    void contextBridgeReportsUnsuccessfulPublishWhenMekoUploadFails() throws Exception {
+        when(mekoGateway.isConfigured()).thenReturn(true);
+        when(mekoGateway.ensureDatapack(anyString()))
+                .thenReturn(new MekoGateway.MekoDatapackInfo("cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farm-fd9c0875"));
+        when(mekoGateway.uploadKnowledgeBaseMarkdown(anyString(), anyString(), anyString(), anyString()))
+                .thenThrow(new InvalidStateException("Meko upload temporarily unavailable"));
+
+        // Ensure farmer has linked datapack
+        mockMvc.perform(post("/api/farmer/marketing/campaigns/generate")
+                        .with(jwtFor(farmerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "targetProductId": "%s",
+                                  "objective": "Seed link for failure test"
+                                }
+                                """.formatted(organicMango.getId())))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/admin/context-bridge/publish").with(jwtFor(adminUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.publishSucceeded").value(false))
+                .andExpect(jsonPath("$.kbUploadStatus").value("MEKO_PUBLISH_FAILED"));
     }
 
     @Test
@@ -380,5 +440,62 @@ class MekoIntegrationApiTests {
                 .andExpect(jsonPath("$.privacyFiltered").value(true))
                 .andExpect(jsonPath("$.mekoConnected").value(false))
                 .andExpect(jsonPath("$.lowStockAlerts[0]", containsString("Badami Organic Mango")));
+    }
+
+    @Test
+    void configuredDatapacksSyncStaleLinksAndIsolateSharedConsumerMemories() {
+        MekoContextLink staleConsumer = new MekoContextLink();
+        staleConsumer.setUser(consumerUser);
+        staleConsumer.setContextScope(MekoContextScope.CONSUMER_ASSISTANT);
+        staleConsumer.setDatapackId("stale-consumer-id");
+        staleConsumer.setDatapackName("stale-consumer");
+        contextLinkRepository.saveAndFlush(staleConsumer);
+
+        MekoContextLink staleFarmer = new MekoContextLink();
+        staleFarmer.setUser(farmerUser);
+        staleFarmer.setContextScope(MekoContextScope.FARM_MARKETING);
+        staleFarmer.setDatapackId("stale-farmer-id");
+        staleFarmer.setDatapackName("stale-farmer");
+        contextLinkRepository.saveAndFlush(staleFarmer);
+
+        String configuredConsumerDp = "0a2c5d13-e487-44c6-86aa-4ddf901659fd";
+        String configuredFarmerDp = "cd68a915-42d8-4d82-b12f-02b699d56c38";
+
+        when(mekoGateway.isConfigured()).thenReturn(true);
+        when(mekoGateway.contextSearch(anyString(), anyString(), anyString(), anyString(), anyInt()))
+                .thenReturn(new MekoGateway.MekoContextSearchResult(
+                        List.of(),
+                        List.of(new MekoGateway.MekoContextHit("memory", "m-other", "Should not surface to shared consumer", "memory")),
+                        List.of(new MekoGateway.MekoContextHit("knowledge_base", "kb-1", "Seasonal organic mango harvest active", "hybrid"))));
+        when(mekoGateway.addMemory(anyString(), anyString(), anyString(), anyMap())).thenReturn("ok");
+
+        ConsumerAssistantServiceImpl configuredConsumerService = new ConsumerAssistantServiceImpl(
+                userRepository, contextLinkRepository, productRepository, productImageRepository,
+                orderItemRepository, wishlistItemRepository, publicProductMapper, mekoGateway,
+                geminiClient, piiSanitizerService, demandAggregationService, configuredConsumerDp);
+
+        var consumerReply = configuredConsumerService.ask(
+                consumerUser.getId(),
+                new AssistantQueryRequest("Need fresh organic mango", "My private preference note"));
+
+        assertThat(consumerReply.datapackId()).isEqualTo(configuredConsumerDp);
+        assertThat(consumerReply.memoriesRecalled()).isEmpty();
+        assertThat(consumerReply.knowledgeBaseHits()).containsExactly("Seasonal organic mango harvest active");
+        verify(mekoGateway).contextSearch(
+                eq(configuredConsumerDp), anyString(), anyString(), eq("knowledge_base"), anyInt());
+        verify(mekoGateway, never()).addMemory(eq(configuredConsumerDp), anyString(), anyString(), anyMap());
+        verify(mekoGateway, never()).recordTrace(eq(configuredConsumerDp), anyString(), anyString(), anyString(), anyString());
+
+        AgenticMarketingServiceImpl configuredFarmerService = new AgenticMarketingServiceImpl(
+                farmerProfileRepository, productRepository, campaignRepository, contextLinkRepository,
+                mekoGateway, geminiClient, piiSanitizerService, demandAggregationService, configuredFarmerDp);
+
+        var farmerCampaign = configuredFarmerService.generateCampaign(
+                farmerUser.getId(),
+                new CreateCampaignRequest(organicMango.getId(), "Promote summer organic mango", null));
+
+        assertThat(farmerCampaign.mekoDatapackId()).isEqualTo(configuredFarmerDp);
+        verify(mekoGateway).contextSearch(
+                eq(configuredFarmerDp), anyString(), anyString(), eq("auto"), anyInt());
     }
 }

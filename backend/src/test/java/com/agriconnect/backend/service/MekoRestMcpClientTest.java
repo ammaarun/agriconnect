@@ -3,13 +3,23 @@ package com.agriconnect.backend.service;
 import com.agriconnect.backend.exception.InvalidStateException;
 import com.agriconnect.backend.service.impl.MekoRestMcpClient;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.containsString;
+import static org.springframework.test.web.client.ExpectedCount.manyTimes;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class MekoRestMcpClientTest {
 
@@ -114,5 +124,120 @@ class MekoRestMcpClientTest {
                 }
                 """);
         assertThat(client.parseConversationId(emptyConversationList, "cd68a915-42d8-4d82-b12f-02b699d56c38")).isNull();
+
+        JsonNode mixedAgentList = objectMapper.readTree("""
+                {
+                  "content": [{
+                    "type": "text",
+                    "text": "{\\"conversations\\":[{\\"id\\":\\"aaaa1111222233334444555566667777\\",\\"agent_id\\":\\"agriconnect-consumer-assistant\\"},{\\"id\\":\\"bbbb1111222233334444555566667777\\",\\"agent_id\\":\\"agriconnect-farmer-agent\\"}],\\"datapack_id\\":\\"cd68a915-42d8-4d82-b12f-02b699d56c38\\"}"
+                  }]
+                }
+                """);
+        assertThat(client.parseConversationId(mixedAgentList, "cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farmer-agent"))
+                .isEqualTo("bbbb1111222233334444555566667777");
+        assertThat(client.parseConversationId(mixedAgentList, "cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-other-agent"))
+                .isNull();
+    }
+
+    @Test
+    void conversationLifecycleCreatesReusesAndRecoversFromExpiredConversationId() {
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://mcp.mekodata.ai/mcp");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        AtomicInteger createCalls = new AtomicInteger(0);
+        AtomicInteger datapackListCalls = new AtomicInteger(0);
+        AtomicInteger contextSearchCalls = new AtomicInteger(0);
+
+        server.expect(manyTimes(), requestTo("https://mcp.mekodata.ai/mcp"))
+                .andExpect(header("Authorization", "Bearer mko_tkn_test"))
+                .andRespond(request -> {
+                    String body = request.getBody().toString();
+                    if (body.contains("\"method\":\"initialize\"")) {
+                        var resp = withSuccess("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                        resp.getHeaders().add("Mcp-Session-Id", "sess-1");
+                        return resp;
+                    }
+                    if (body.contains("\"method\":\"notifications/initialized\"")) {
+                        return withSuccess("{}", MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"method\":\"tools/list\"")) {
+                        String toolsJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":["
+                                + "{\"name\":\"conversation_list\"},"
+                                + "{\"name\":\"conversation_create\"},"
+                                + "{\"name\":\"datapack_list\"},"
+                                + "{\"name\":\"context_search\"}"
+                                + "]}}";
+                        return withSuccess(toolsJson, MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"conversation_list\"")) {
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"conversations\\\":[],\\\"datapack_id\\\":\\\"cd68a915-42d8-4d82-b12f-02b699d56c38\\\"}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"conversation_create\"")) {
+                        int count = createCalls.incrementAndGet();
+                        String cid = count == 1
+                                ? "c093ba1f05e3a905b8dd5321db16bf2b"
+                                : "d194ca2f05e3a905b8dd5321db16bf99";
+                        String payload = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\""
+                                + cid + "\\\",\\\"user_id\\\":\\\"6a4e5d87-8c7b-43f2-8abd-c2034f1c8ae2\\\"}\"}]}}";
+                        return withSuccess(payload, MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"datapack_list\"")) {
+                        datapackListCalls.incrementAndGet();
+                        if (!body.contains("c093ba1f05e3a905b8dd5321db16bf2b")) {
+                            return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":\\\"conversation_id_required\\\",\\\"detail\\\":\\\"Pass conversation_id\\\"}\"}]}}",
+                                    MediaType.APPLICATION_JSON).createResponse(request);
+                        }
+                        String packs = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[{\\\"datapack_id\\\":\\\"cd68a915-42d8-4d82-b12f-02b699d56c38\\\",\\\"datapack_name\\\":\\\"agriconnect-farm-fd9c0875\\\"},{\\\"datapack_id\\\":\\\"0a2c5d13-e487-44c6-86aa-4ddf901659fd\\\",\\\"datapack_name\\\":\\\"agriconnect-consumer-c5b07f35\\\"}]\"}]}}";
+                        return withSuccess(packs, MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"context_search\"")) {
+                        int attempt = contextSearchCalls.incrementAndGet();
+                        if (attempt == 1) {
+                            // First attempt sees reused conversation id
+                            assertThat(body).contains("c093ba1f05e3a905b8dd5321db16bf2b");
+                            return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"knowledge_base\\\":[{\\\"document_id\\\":\\\"kb-1\\\",\\\"chunk\\\":\\\"Organic tomato demand surge\\\"}]}\"}]}}",
+                                    MediaType.APPLICATION_JSON).createResponse(request);
+                        }
+                        if (attempt == 2) {
+                            // Simulate expired conversation id on server -> forces refresh retry
+                            return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":\\\"conversation_id_required\\\",\\\"detail\\\":\\\"Expired stored chat\\\"}\"}]}}",
+                                    MediaType.APPLICATION_JSON).createResponse(request);
+                        }
+                        // Retry succeeds with freshly created conversation id
+                        assertThat(body).contains("d194ca2f05e3a905b8dd5321db16bf99");
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"knowledge_base\\\":[{\\\"document_id\\\":\\\"kb-2\\\",\\\"chunk\\\":\\\"Recovered search hit\\\"}]}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    throw new AssertionError("Unexpected MCP body: " + body);
+                });
+
+        MekoRestMcpClient client = new MekoRestMcpClient(
+                objectMapper,
+                builder.build(),
+                "https://mcp.mekodata.ai/mcp",
+                "mko_tkn_test",
+                "0a2c5d13-e487-44c6-86aa-4ddf901659fd",
+                "cd68a915-42d8-4d82-b12f-02b699d56c38");
+
+        // 1. checkConnection creates 32-hex conversation id and propagates it to datapack_list
+        MekoGateway.MekoConnectionStatus status = client.checkConnection();
+        assertThat(status.connected()).isTrue();
+        assertThat(status.datapackCount()).isEqualTo(2);
+        assertThat(createCalls.get()).isEqualTo(1);
+        assertThat(datapackListCalls.get()).isEqualTo(1);
+
+        // 2. Reuse for same (datapackId, agentId) without calling conversation_create again
+        MekoGateway.MekoContextSearchResult reusedSearch = client.contextSearch(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-agent", "tomatoes", "auto", 3);
+        assertThat(reusedSearch.knowledgeBaseHits()).hasSize(1);
+        assertThat(createCalls.get()).isEqualTo(1);
+
+        // 3. Expired conversation id on next call automatically refreshes conversation_id and retries
+        MekoGateway.MekoContextSearchResult recoveredSearch = client.contextSearch(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-agent", "millets", "auto", 3);
+        assertThat(recoveredSearch.knowledgeBaseHits().getFirst().text()).contains("Recovered search hit");
+        assertThat(createCalls.get()).isEqualTo(2);
     }
 }

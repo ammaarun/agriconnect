@@ -115,39 +115,55 @@ public class ContextBridgeServiceImpl implements ContextBridgeService {
         String consumerDp = resolveConsumerDatapackId();
         String farmerDp = resolveFarmerDatapackId(null);
 
-        String uploadStatus = "MEKO_NOT_CONFIGURED";
+        String uploadStatus = !mekoGateway.isConfigured()
+                ? "MEKO_NOT_CONFIGURED"
+                : "FARMER_DATAPACK_UNCONFIGURED";
         String documentKey = "";
+        boolean publishSucceeded = false;
+        String privacyNote = "Aggregated and sanitized; Meko Knowledge Base publish was not executed.";
         List<String> highlights = new ArrayList<>();
 
         if (mekoGateway.isConfigured() && !farmerDp.isBlank()) {
-            String filename = "agriconnect-demand-brief-" + LocalDate.now() + ".md";
-            MekoGateway.MekoKbUploadResult kbResult = mekoGateway.uploadKnowledgeBaseMarkdown(
-                    farmerDp, BRIDGE_AGENT_ID, filename, sanitizedBrief.sanitizedText());
-            uploadStatus = kbResult.state();
-            documentKey = kbResult.documentKey();
+            try {
+                String filename = "agriconnect-demand-brief-" + LocalDate.now() + ".md";
+                MekoGateway.MekoKbUploadResult kbResult = mekoGateway.uploadKnowledgeBaseMarkdown(
+                        farmerDp, BRIDGE_AGENT_ID, filename, sanitizedBrief.sanitizedText());
+                uploadStatus = kbResult.state() != null && !kbResult.state().isBlank()
+                        ? kbResult.state() : "MEKO_PUBLISH_FAILED";
+                documentKey = kbResult.documentKey() != null ? kbResult.documentKey() : "";
 
-            String summaryNote = buildCompactSummaryNote(snapshot.signals(), snapshot.topSearchTopics());
-            String sanitizedSummary = piiSanitizerService.sanitize(summaryNote);
-            mekoGateway.addMemory(
-                    farmerDp,
-                    BRIDGE_AGENT_ID,
-                    sanitizedSummary,
-                    Map.of("kind", "approved_demand_bridge", "date", LocalDate.now().toString()));
-            mekoGateway.recordTrace(
-                    farmerDp,
-                    BRIDGE_AGENT_ID,
-                    "Context-Bridge-Publish",
-                    "Sanitized marketplace demand aggregation (" + snapshot.signals().size() + " signals)",
-                    "Published approved brief to Farmer Meko datapack (" + uploadStatus + ")");
-            highlights.add(sanitizedSummary);
+                if (!"EMPTY".equals(uploadStatus) && !"SKIPPED".equals(uploadStatus) && !"MEKO_PUBLISH_FAILED".equals(uploadStatus)) {
+                    String summaryNote = buildCompactSummaryNote(snapshot.signals(), snapshot.topSearchTopics());
+                    String sanitizedSummary = piiSanitizerService.sanitize(summaryNote);
+                    mekoGateway.addMemory(
+                            farmerDp,
+                            BRIDGE_AGENT_ID,
+                            sanitizedSummary,
+                            Map.of("kind", "approved_demand_bridge", "date", LocalDate.now().toString()));
+                    mekoGateway.recordTrace(
+                            farmerDp,
+                            BRIDGE_AGENT_ID,
+                            "Context-Bridge-Publish",
+                            "Sanitized marketplace demand aggregation (" + snapshot.signals().size() + " signals)",
+                            "Published approved brief to Farmer Meko datapack (" + uploadStatus + ")");
+                    highlights.add(sanitizedSummary);
 
-            if (!consumerDp.isBlank()) {
-                String supplyBrief = piiSanitizerService.sanitize(buildSupplyAvailabilityNote(snapshot.signals()));
-                mekoGateway.addMemory(
-                        consumerDp,
-                        BRIDGE_AGENT_ID,
-                        supplyBrief,
-                        Map.of("kind", "approved_supply_context", "date", LocalDate.now().toString()));
+                    if (!consumerDp.isBlank()) {
+                        String supplyBrief = piiSanitizerService.sanitize(buildSupplyAvailabilityNote(snapshot.signals()));
+                        mekoGateway.addMemory(
+                                consumerDp,
+                                BRIDGE_AGENT_ID,
+                                supplyBrief,
+                                Map.of("kind", "approved_supply_context", "date", LocalDate.now().toString()));
+                    }
+                    publishSucceeded = true;
+                    privacyNote = "Approved and sanitized before publishing to Meko Knowledge Base & Memory.";
+                }
+            } catch (Exception ex) {
+                log.warn("Meko KB context publish failed: {}", ex.getMessage());
+                uploadStatus = "MEKO_PUBLISH_FAILED";
+                publishSucceeded = false;
+                privacyNote = "Sanitized brief generated locally, but Meko Knowledge Base publish failed: " + ex.getMessage();
             }
         }
 
@@ -157,13 +173,14 @@ public class ContextBridgeServiceImpl implements ContextBridgeService {
                 mekoGateway.isConfigured(),
                 sanitizedBrief.clean(),
                 sanitizedBrief.redactionCount(),
-                "Approved and sanitized before publishing to Meko Knowledge Base & Memory.",
+                privacyNote,
                 snapshot.signals(),
                 snapshot.topSearchTopics(),
                 highlights,
                 sanitizedBrief.sanitizedText(),
                 uploadStatus,
-                documentKey
+                documentKey,
+                publishSucceeded
         );
     }
 

@@ -286,24 +286,34 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
     private Optional<MekoContextLink> resolveFarmerContextLink(FarmerProfile farmer) {
         Optional<MekoContextLink> existing = contextLinkRepository.findByUserIdAndContextScope(
                 farmer.getUser().getId(), MekoContextScope.FARM_MARKETING);
+        if (!configuredFarmerDatapackId.isBlank()) {
+            if (existing.isPresent()) {
+                MekoContextLink link = existing.get();
+                if (!configuredFarmerDatapackId.equals(link.getDatapackId())) {
+                    link.setDatapackId(configuredFarmerDatapackId);
+                    link.setDatapackName(configuredDatapackLabel("agriconnect-farm", configuredFarmerDatapackId));
+                    return Optional.of(contextLinkRepository.saveAndFlush(link));
+                }
+                return existing;
+            }
+            MekoContextLink link = new MekoContextLink();
+            link.setUser(farmer.getUser());
+            link.setContextScope(MekoContextScope.FARM_MARKETING);
+            link.setDatapackId(configuredFarmerDatapackId);
+            link.setDatapackName(configuredDatapackLabel("agriconnect-farm", configuredFarmerDatapackId));
+            return Optional.of(contextLinkRepository.saveAndFlush(link));
+        }
         if (existing.isPresent()) {
             return existing;
         }
         try {
-            MekoGateway.MekoDatapackInfo info;
-            if (!configuredFarmerDatapackId.isBlank()) {
-                info = new MekoGateway.MekoDatapackInfo(
-                        configuredFarmerDatapackId,
-                        "agriconnect-farm-fd9c0875");
-            } else {
-                if (!mekoGateway.isConfigured()) {
-                    return Optional.empty();
-                }
-                String shortId = farmer.getId().toString().substring(0, 8);
-                info = mekoGateway.ensureDatapack("agriconnect-farm-" + shortId);
-                if (info == null || info.id() == null || info.id().isBlank()) {
-                    return Optional.empty();
-                }
+            if (!mekoGateway.isConfigured()) {
+                return Optional.empty();
+            }
+            String shortId = farmer.getId().toString().substring(0, 8);
+            MekoGateway.MekoDatapackInfo info = mekoGateway.ensureDatapack("agriconnect-farm-" + shortId);
+            if (info == null || info.id() == null || info.id().isBlank()) {
+                return Optional.empty();
             }
 
             MekoContextLink link = new MekoContextLink();
@@ -316,6 +326,10 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
             log.warn("Meko farmer datapack lookup fallback: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    private String configuredDatapackLabel(String prefix, String datapackId) {
+        return datapackId.length() >= 8 ? prefix + "-" + datapackId.substring(0, 8) : prefix + "-configured";
     }
 
     private String chooseSegment(Product product, CreateCampaignRequest request, String learnings) {

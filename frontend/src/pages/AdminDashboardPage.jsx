@@ -6,6 +6,7 @@ export default function AdminDashboardPage() {
   const [dashboard, setDashboard] = useState(null);
   const [bridgeReport, setBridgeReport] = useState(null);
   const [bridgeMsg, setBridgeMsg] = useState('');
+  const [bridgeError, setBridgeError] = useState('');
   const [bridgeBusy, setBridgeBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
@@ -20,12 +21,13 @@ export default function AdminDashboardPage() {
 
   const handlePreviewBridge = async () => {
     setBridgeMsg('');
+    setBridgeError('');
     setBridgeBusy(true);
     try {
       const { data } = await apiClient.get('/admin/context-bridge/preview');
       setBridgeReport(data);
     } catch (err) {
-      setErrorMsg(extractApiError(err, 'Could not preview Meko Context Bridge.').message);
+      setBridgeError(extractApiError(err, 'Could not preview Meko Context Bridge.').message);
     } finally {
       setBridgeBusy(false);
     }
@@ -33,13 +35,20 @@ export default function AdminDashboardPage() {
 
   const handlePublishBridge = async () => {
     setBridgeMsg('');
+    setBridgeError('');
     setBridgeBusy(true);
     try {
       const { data } = await apiClient.post('/admin/context-bridge/publish');
       setBridgeReport(data);
-      setBridgeMsg(`Published sanitized demand brief to Meko (${data.kbUploadStatus}).`);
+      const succeeded = data.publishSucceeded === true
+        || (data.kbUploadStatus && !/NOT_CONFIGURED|UNCONFIGURED|FAILED|SKIPPED|EMPTY/i.test(data.kbUploadStatus));
+      if (succeeded) {
+        setBridgeMsg(`Published sanitized demand brief to Meko (${data.kbUploadStatus}).`);
+      } else {
+        setBridgeError(`Meko publish did not succeed (${data.kbUploadStatus}): ${data.privacyNote || 'Check Meko configuration and datapack status.'}`);
+      }
     } catch (err) {
-      setErrorMsg(extractApiError(err, 'Could not publish brief to Meko Knowledge Base.').message);
+      setBridgeError(extractApiError(err, 'Could not publish brief to Meko Knowledge Base.').message);
     } finally {
       setBridgeBusy(false);
     }
@@ -130,6 +139,7 @@ export default function AdminDashboardPage() {
         </div>
 
         {bridgeMsg && <div className="alert alert-success">{bridgeMsg}</div>}
+        {bridgeError && <div className="alert alert-error">{bridgeError}</div>}
 
         {bridgeReport && (
           <div className="form-stack" style={{ gap: '0.75rem' }}>

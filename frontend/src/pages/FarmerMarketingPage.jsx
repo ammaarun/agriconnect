@@ -5,6 +5,7 @@ import StatusBadge from '../components/StatusBadge';
 
 export default function FarmerMarketingPage() {
   const [mekoStatus, setMekoStatus] = useState(null);
+  const [demandInsights, setDemandInsights] = useState(null);
   const [products, setProducts] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [form, setForm] = useState({ targetProductId: '', objective: '', audienceHint: '' });
@@ -15,12 +16,14 @@ export default function FarmerMarketingPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [statusRes, prodRes, campRes] = await Promise.all([
+      const [statusRes, insightsRes, prodRes, campRes] = await Promise.all([
         apiClient.get('/farmer/marketing/status'),
+        apiClient.get('/farmer/marketing/demand-insights'),
         apiClient.get('/farmer/products', { params: { page: 0, size: 50 } }),
         apiClient.get('/farmer/marketing/campaigns'),
       ]);
       setMekoStatus(statusRes.data);
+      setDemandInsights(insightsRes.data);
       const prodList = prodRes.data?.content || [];
       setProducts(prodList);
       setCampaigns(campRes.data || []);
@@ -32,6 +35,15 @@ export default function FarmerMarketingPage() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  const handleUseInsight = (signal) => {
+    setForm((prev) => ({
+      ...prev,
+      objective: `Meet ${signal.demandStrength.toLowerCase()} consumer demand for ${signal.categoryName} (${signal.farmingType})`,
+      audienceHint: `${signal.farmingType === 'ORGANIC' ? 'Organic-seeking' : 'Fresh-produce'} ${signal.categoryName} buyers`,
+    }));
+    setStatusMsg(`Loaded anonymized demand insight for ${signal.categoryName} into the campaign form.`);
+  };
 
   const handleGenerate = async (e) => {
     e.preventDefault();
@@ -75,9 +87,9 @@ export default function FarmerMarketingPage() {
     <div className="form-stack" style={{ gap: '1.5rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
         <div>
-          <h1 style={{ marginBottom: '0.2rem' }}>Agentic Marketing Studio (Meko Context Engine)</h1>
+          <h1 style={{ marginBottom: '0.2rem' }}>Agentic Marketing Studio (Meko Context Bridge)</h1>
           <p style={{ margin: 0, color: 'var(--color-text-muted)' }}>
-            Coordinate Research, Copywriting, and Learning agents across campaign cycles using Meko Datapacks.
+            Retrieves sanitized consumer demand context via Meko and coordinates Research, Copywriting, and Learning agents.
           </p>
         </div>
         {mekoStatus && (
@@ -98,6 +110,67 @@ export default function FarmerMarketingPage() {
       )}
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
       {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      {demandInsights && (
+        <section className="card form-stack">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h2 style={{ margin: 0 }}>Shared Consumer Demand Context (Privacy-Filtered)</h2>
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              {demandInsights.privacyFiltered && <span className="badge badge-green">Zero Consumer PII</span>}
+              {demandInsights.farmerDatapackId && (
+                <span className="badge badge-green">Datapack: {demandInsights.farmerDatapackId}</span>
+              )}
+            </div>
+          </div>
+
+          {demandInsights.mekoKnowledgeBaseHits?.length > 0 && (
+            <div className="alert alert-info" style={{ marginBottom: 0 }}>
+              <strong>Meko Knowledge Base (`context_search`):</strong>
+              <ul style={{ margin: '0.35rem 0 0', paddingLeft: '1.1rem' }}>
+                {demandInsights.mekoKnowledgeBaseHits.map((hit, idx) => (
+                  <li key={idx}>{hit}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {demandInsights.lowStockAlerts?.length > 0 && (
+            <div className="alert alert-warning" style={{ marginBottom: 0 }}>
+              <strong>Farm Low-Stock Alerts:</strong> {demandInsights.lowStockAlerts.join(' · ')}
+            </div>
+          )}
+
+          {demandInsights.demandSignals?.length > 0 ? (
+            <div className="grid-2">
+              {demandInsights.demandSignals.slice(0, 4).map((sig, idx) => (
+                <div key={idx} className="card" style={{ padding: '0.85rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                    <strong>{sig.categoryName} ({sig.farmingType})</strong>
+                    <span className={`badge ${sig.demandStrength === 'HIGH' ? 'badge-green' : 'badge-orange'}`}>
+                      {sig.demandStrength}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.84rem', color: 'var(--color-text-muted)', margin: '0.35rem 0' }}>
+                    Orders: {sig.orderCount} &middot; Cart: {sig.cartCount} &middot; Wishlist: {sig.wishlistCount} &middot; Active: {sig.activeProductCount}
+                  </div>
+                  <p style={{ fontSize: '0.86rem', margin: '0 0 0.5rem' }}>{sig.recommendation}</p>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => handleUseInsight(sig)}
+                  >
+                    Use in Campaign
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p style={{ margin: 0, color: 'var(--color-text-muted)' }}>
+              No aggregated demand rows yet. Once consumers browse, wishlist, or order, sanitized demand briefs appear here.
+            </p>
+          )}
+        </section>
+      )}
 
       <section className="card">
         <h2>Launch Next Marketing Cycle (Cycle {campaigns.length + 1})</h2>
@@ -122,7 +195,7 @@ export default function FarmerMarketingPage() {
               name="audienceHint"
               value={form.audienceHint}
               onChange={(e) => setForm((p) => ({ ...p, audienceHint: e.target.value }))}
-              placeholder="e.g. Weekend organic families in Bengaluru"
+              placeholder="e.g. Weekend organic families"
             />
           </div>
 
@@ -175,7 +248,7 @@ export default function FarmerMarketingPage() {
                   <strong>Promotional Copy:</strong> {c.promoMessage}
                 </div>
                 <div style={{ fontSize: '0.88rem' }}>
-                  <strong>Meko Learnings Recalled:</strong> {c.mekoLearningsUsed}
+                  <strong>Meko Context &amp; Learnings Recalled:</strong> {c.mekoLearningsUsed}
                 </div>
                 <div style={{ fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>
                   <strong>Multi-Agent Decision Trace:</strong> {c.decisionTrace}

@@ -14,7 +14,17 @@ import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,10 +40,13 @@ public class MekoRestMcpClient implements MekoGateway {
     private static final Logger log = LoggerFactory.getLogger(MekoRestMcpClient.class);
     private static final String MCP_ACCEPT = "application/json, text/event-stream";
     private static final String DEFAULT_AGENT_ID = "agriconnect-agent";
+    private static final int KB_HEAD_BYTES = 3072;
+    private static final int MAX_KB_FILE_BYTES = 5 * 1024 * 1024;
     private static final Pattern UUID_PATTERN = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
     private final RestClient restClient;
+    private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
     private final String mcpUrl;
     private final String apiKey;
@@ -51,6 +64,9 @@ public class MekoRestMcpClient implements MekoGateway {
         this.mcpUrl = mcpUrl;
         this.apiKey = apiKey != null ? apiKey.trim() : "";
         this.restClient = RestClient.builder().baseUrl(mcpUrl).build();
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(15))
+                .build();
     }
 
     @Override
@@ -161,6 +177,172 @@ public class MekoRestMcpClient implements MekoGateway {
     }
 
     @Override
+    public MekoContextSearchResult contextSearch(String datapackId,
+                                                 String agentId,
+                                                 String query,
+                                                 String forceSource,
+                                                 int limit) {
+        assertConfigured();
+        McpSession session = initializeSession();
+        String effectiveAgent = (agentId != null && !agentId.isBlank()) ? agentId : DEFAULT_AGENT_ID;
+        String convId = ensureConversationId(session, datapackId, effectiveAgent, "Context search");
+
+        if (!session.toolNames().isEmpty() && !session.toolNames().contains("context_search")) {
+            List<MekoContextHit> memHits = searchMemories(datapackId, effectiveAgent, query).stream()
+                    .map(h -> new MekoContextHit("memory", h.id(), h.text(), "memory"))
+                    .toList();
+            return new MekoContextSearchResult(List.of(), memHits, List.of());
+        }
+
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("query", query);
+        args.put("conversation_id", convId != null ? convId : "");
+        if (datapackId != null && !datapackId.isBlank()) {
+            args.put("datapack_id", datapackId);
+        }
+        args.put("agent_id", effectiveAgent);
+        args.put("limit", Math.max(1, Math.min(limit, 20)));
+        if (forceSource != null && !forceSource.isBlank()) {
+            args.put("force_source", forceSource);
+        }
+
+        JsonNode result = callTool(session, "context_search", args);
+        return parseContextSearchResult(result);
+    }
+
+    @Override
+    public List<MekoContextHit> searchKnowledgeBase(String datapackId,
+                                                    String agentId,
+                                                    String query,
+                                                    int limit) {
+        assertConfigured();
+        if (datapackId == null || datapackId.isBlank()) {
+            return List.of();
+        }
+        McpSession session = initializeSession();
+        String effectiveAgent = (agentId != null && !agentId.isBlank()) ? agentId : DEFAULT_AGENT_ID;
+        String convId = ensureConversationId(session, datapackId, effectiveAgent, "Knowledge base search");
+
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("query", query);
+        args.put("conversation_id", convId != null ? convId : "");
+        args.put("datapack_id", datapackId);
+        args.put("agent_id", effectiveAgent);
+        args.put("limit", Math.max(1, Math.min(limit, 20)));
+
+        JsonNode result = callTool(session, "knowledgebase_search", args);
+        return parseKnowledgeBaseHits(result);
+    }
+
+    @Override
+    public MekoKbUploadResult uploadKnowledgeBaseMarkdown(String datapackId,
+                                                            String agentId,
+                                                            String filename,
+                                                            String markdownContent) {
+        assertConfigured();
+        if (markdownContent == null || markdownContent.isBlank()) {
+            return new MekoKbUploadResult("", false, "EMPTY", "Knowledge base document is empty");
+        }
+        byte[] bytes = markdownContent.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_KB_FILE_BYTES) {
+            throw new InvalidStateException("Knowledge base document exceeds 5 MB free-tier file limit");
+        }
+
+        McpSession session = initializeSession();
+        String effectiveAgent = (agentId != null && !agentId.isBlank()) ? agentId : DEFAULT_AGENT_ID;
+        String convId = ensureConversationId(session, datapackId, effectiveAgent, "Publish KB context");
+
+        String sha256Hex = sha256Hex(bytes);
+        int headLength = Math.min(bytes.length, KB_HEAD_BYTES);
+        byte[] headBytes = new byte[headLength];
+        System.arraycopy(bytes, 0, headBytes, 0, headLength);
+        String headBase64 = Base64.getEncoder().encodeToString(headBytes);
+
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("filename", filename);
+        args.put("size", bytes.length);
+        args.put("content_hash", sha256Hex);
+        args.put("conversation_id", convId != null ? convId : "");
+        args.put("content_head_base64", headBase64);
+        if (datapackId != null && !datapackId.isBlank()) {
+            args.put("datapack_id", datapackId);
+        }
+        args.put("agent_id", effectiveAgent);
+
+        JsonNode uploadSpecResult = callTool(session, "knowledgebase_upload_document", args);
+        JsonNode spec = unwrapToolResultJson(uploadSpecResult);
+
+        boolean alreadyUploaded = spec.path("already_uploaded").asBoolean(false);
+        String key = firstNonBlank(spec, "key", "document_key");
+        String presignedUrl = firstNonBlank(spec, "url");
+
+        if (alreadyUploaded || presignedUrl == null || presignedUrl.isBlank()) {
+            return new MekoKbUploadResult(
+                    key != null ? key : "",
+                    true,
+                    "INDEXED_OR_QUEUED",
+                    "Identical knowledge-base brief already exists in Meko (SHA-256 deduplicated)");
+        }
+
+        JsonNode fieldsNode = spec.path("fields");
+        uploadPresignedMultipart(presignedUrl, fieldsNode, filename, bytes);
+
+        String docState = "UPLOADED";
+        if (key != null && !key.isBlank() && session.toolNames().contains("knowledgebase_document_status")) {
+            try {
+                Map<String, Object> statusArgs = new LinkedHashMap<>();
+                statusArgs.put("document_key", key);
+                statusArgs.put("conversation_id", convId != null ? convId : "");
+                if (datapackId != null && !datapackId.isBlank()) {
+                    statusArgs.put("datapack_id", datapackId);
+                }
+                statusArgs.put("agent_id", effectiveAgent);
+                JsonNode statusRes = unwrapToolResultJson(callTool(session, "knowledgebase_document_status", statusArgs));
+                String stateVal = firstNonBlank(statusRes, "state", "status");
+                if (stateVal != null) {
+                    docState = stateVal;
+                }
+            } catch (Exception ex) {
+                log.debug("knowledgebase_document_status check deferred: {}", ex.getMessage());
+            }
+        }
+
+        return new MekoKbUploadResult(
+                key != null ? key : "",
+                false,
+                docState,
+                "Uploaded sanitized brief to Meko Knowledge Base");
+    }
+
+    @Override
+    public String promoteMemoriesToKnowledgeBase(String datapackId, String agentId, List<String> memoryIds) {
+        assertConfigured();
+        if (memoryIds == null || memoryIds.isEmpty()) {
+            return "";
+        }
+        List<String> validIds = memoryIds.stream()
+                .filter(id -> id != null && UUID_PATTERN.matcher(id).matches())
+                .toList();
+        if (validIds.isEmpty()) {
+            return "";
+        }
+        McpSession session = initializeSession();
+        String effectiveAgent = (agentId != null && !agentId.isBlank()) ? agentId : DEFAULT_AGENT_ID;
+        String convId = ensureConversationId(session, datapackId, effectiveAgent, "Promote memory to KB");
+
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("conversation_id", convId != null ? convId : "");
+        args.put("memory_ids", validIds);
+        args.put("agent_id", effectiveAgent);
+        if (datapackId != null && !datapackId.isBlank()) {
+            args.put("datapack_id", datapackId);
+        }
+
+        JsonNode result = callTool(session, "memory_promote", args);
+        return extractCombinedText(result);
+    }
+
+    @Override
     public String addMemory(String datapackId, String agentId, String text, Map<String, Object> metadata) {
         assertConfigured();
         McpSession session = initializeSession();
@@ -195,43 +377,55 @@ public class MekoRestMcpClient implements MekoGateway {
         String effectiveAgent = (agentId != null && !agentId.isBlank()) ? agentId : DEFAULT_AGENT_ID;
         String convId = ensureConversationId(session, datapackId, effectiveAgent, title);
 
-        if (convId != null && !convId.isBlank() && session.toolNames().contains("conversation_add_message")) {
+        boolean traceRecorded = false;
+
+        if (convId != null && !convId.isBlank()
+                && (session.toolNames().isEmpty() || session.toolNames().contains("conversation_add_message"))) {
             try {
                 Map<String, Object> msgArgs = new LinkedHashMap<>();
                 msgArgs.put("conversation_id", convId);
-                msgArgs.put("role", "assistant");
-                msgArgs.put("content", "[" + effectiveAgent + " | " + title + "]\nInput: "
-                        + inputSummary + "\nDecision: " + outputSummary);
+                msgArgs.put("input", inputSummary != null && !inputSummary.isBlank() ? inputSummary : title);
+                msgArgs.put("output", outputSummary != null && !outputSummary.isBlank() ? outputSummary : "Completed");
+                msgArgs.put("agent_id", effectiveAgent);
+                msgArgs.put("reasoning", title);
                 if (datapackId != null && !datapackId.isBlank()) {
                     msgArgs.put("datapack_id", datapackId);
                 }
                 callTool(session, "conversation_add_message", msgArgs);
+                traceRecorded = true;
             } catch (Exception ex) {
                 log.debug("conversation_add_message trace skipped: {}", ex.getMessage());
             }
         }
 
-        if (session.toolNames().contains("artifact_put")) {
+        if (convId != null && !convId.isBlank() && session.toolNames().contains("artifact_put")) {
             try {
-                Map<String, Object> args = new LinkedHashMap<>();
-                args.put("datapack_id", datapackId);
-                if (convId != null && !convId.isBlank()) {
-                    args.put("conversation_id", convId);
-                }
-                args.put("name", title.replaceAll("[^A-Za-z0-9._-]", "-").toLowerCase() + ".md");
-                args.put("content", "# " + title + "\n\n- **Agent:** " + effectiveAgent
+                String markdown = "# " + title + "\n\n- **Agent:** " + effectiveAgent
                         + "\n- **Input:** " + inputSummary
-                        + "\n- **Decision Output:** " + outputSummary);
+                        + "\n- **Decision Output:** " + outputSummary;
+                String base64 = Base64.getEncoder().encodeToString(markdown.getBytes(StandardCharsets.UTF_8));
+
+                Map<String, Object> args = new LinkedHashMap<>();
+                args.put("filename", title.replaceAll("[^A-Za-z0-9._-]", "-").toLowerCase() + ".md");
+                args.put("content_base64", base64);
+                args.put("content_type", "text/markdown");
+                args.put("conversation_id", convId);
+                if (datapackId != null && !datapackId.isBlank()) {
+                    args.put("datapack_id", datapackId);
+                }
+                args.put("agent_id", effectiveAgent);
                 callTool(session, "artifact_put", args);
-                return;
+                traceRecorded = true;
             } catch (Exception ex) {
-                log.debug("artifact_put trace fallback to memory_add: {}", ex.getMessage());
+                log.debug("artifact_put trace skipped: {}", ex.getMessage());
             }
         }
 
-        addMemory(datapackId, effectiveAgent,
-                "[Decision Trace: " + title + "] " + inputSummary + " => " + outputSummary,
-                Map.of("kind", "decision_trace", "title", title));
+        if (!traceRecorded) {
+            addMemory(datapackId, effectiveAgent,
+                    "[Decision Trace: " + title + "] " + inputSummary + " => " + outputSummary,
+                    Map.of("kind", "decision_trace", "title", title));
+        }
     }
 
     public JsonNode parseRpcPayload(String rawBody) {
@@ -265,6 +459,34 @@ public class MekoRestMcpClient implements MekoGateway {
         } catch (Exception ex) {
             throw new InvalidStateException("Could not parse Meko MCP response: " + ex.getMessage());
         }
+    }
+
+    public MekoContextSearchResult parseContextSearchResult(JsonNode result) {
+        JsonNode root = unwrapToolResultJson(result);
+        List<MekoContextHit> convHits = new ArrayList<>();
+        List<MekoContextHit> memHits = new ArrayList<>();
+        List<MekoContextHit> kbHits = new ArrayList<>();
+
+        collectContextBucket(root.path("conversation"), "conversation", convHits);
+        collectContextBucket(root.path("conversations"), "conversation", convHits);
+        collectContextBucket(root.path("memory"), "memory", memHits);
+        collectContextBucket(root.path("memories"), "memory", memHits);
+        collectContextBucket(root.path("knowledge_base"), "knowledge_base", kbHits);
+        collectContextBucket(root.path("knowledgebase"), "knowledge_base", kbHits);
+        collectContextBucket(root.path("kb"), "knowledge_base", kbHits);
+
+        if (convHits.isEmpty() && memHits.isEmpty() && kbHits.isEmpty() && root.has("results")) {
+            collectContextBucket(root.path("results"), "context", memHits);
+        }
+
+        return new MekoContextSearchResult(convHits, memHits, kbHits);
+    }
+
+    public List<MekoContextHit> parseKnowledgeBaseHits(JsonNode result) {
+        JsonNode root = unwrapToolResultJson(result);
+        List<MekoContextHit> hits = new ArrayList<>();
+        collectContextBucket(root, "knowledge_base", hits);
+        return hits;
     }
 
     public List<MekoDatapackInfo> parseDatapacksFromResult(JsonNode result) {
@@ -330,12 +552,108 @@ public class MekoRestMcpClient implements MekoGateway {
 
     public String parseFirstUuid(JsonNode result) {
         JsonNode unwrapped = unwrapToolResultJson(result);
-        String explicit = findUuidInNode(unwrapped);
+        String explicit = findUuidInNode(unwrapped, null);
         if (explicit != null) {
             return explicit;
         }
         Matcher matcher = UUID_PATTERN.matcher(extractCombinedText(result));
         return matcher.find() ? matcher.group() : null;
+    }
+
+    /**
+     * Extracts a conversation UUID from conversation_list / conversation_create responses without
+     * ever mistaking datapack_id or project_id fields for a conversation_id.
+     */
+    public String parseConversationId(JsonNode result, String datapackId) {
+        JsonNode unwrapped = unwrapToolResultJson(result);
+        if (unwrapped.isObject() && unwrapped.has("conversations") && unwrapped.get("conversations").isArray()) {
+            JsonNode conversations = unwrapped.get("conversations");
+            if (conversations.isEmpty()) {
+                return null;
+            }
+            return findUuidInNode(conversations, datapackId);
+        }
+        return findUuidInNode(unwrapped, datapackId);
+    }
+
+    private void uploadPresignedMultipart(String url, JsonNode fieldsNode, String filename, byte[] fileBytes) {
+        try {
+            String boundary = "----AgriConnectMeko" + UUID.randomUUID().toString().replace("-", "");
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+
+            if (fieldsNode != null && fieldsNode.isObject()) {
+                for (var entry : fieldsNode.properties()) {
+                    writeFormField(baos, boundary, entry.getKey(), entry.getValue().asString(""));
+                }
+            }
+
+            baos.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            baos.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            baos.write("Content-Type: text/markdown\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            baos.write(fileBytes);
+            baos.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .timeout(Duration.ofSeconds(30))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray()))
+                    .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new InvalidStateException(
+                        "Meko S3 knowledge-base upload failed with HTTP " + resp.statusCode());
+            }
+        } catch (InvalidStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new InvalidStateException("Failed uploading brief to Meko knowledge-base S3: " + ex.getMessage());
+        }
+    }
+
+    private void writeFormField(ByteArrayOutputStream baos, String boundary, String name, String value) throws Exception {
+        baos.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        baos.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        baos.write(value.getBytes(StandardCharsets.UTF_8));
+        baos.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private String sha256Hex(byte[] bytes) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(bytes));
+        } catch (Exception ex) {
+            throw new InvalidStateException("Could not compute SHA-256 digest: " + ex.getMessage());
+        }
+    }
+
+    private void collectContextBucket(JsonNode node, String defaultSource, List<MekoContextHit> out) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return;
+        }
+        if (node.isArray()) {
+            for (JsonNode child : node) {
+                collectContextBucket(child, defaultSource, out);
+            }
+            return;
+        }
+        if (node.isObject()) {
+            String text = firstNonBlank(node, "text", "content", "chunk", "memory", "summary", "output", "snippet");
+            if (text != null) {
+                String id = firstNonBlank(node, "id", "document_id", "memory_id", "chunk_id");
+                String matchType = firstNonBlank(node, "match_type", "matchType", "source");
+                out.add(new MekoContextHit(
+                        defaultSource,
+                        id != null ? id : UUID.randomUUID().toString(),
+                        text,
+                        matchType != null ? matchType : defaultSource));
+                return;
+            }
+            for (var entry : node.properties()) {
+                collectContextBucket(entry.getValue(), defaultSource, out);
+            }
+        }
     }
 
     private String ensureConversationId(McpSession session, String datapackId, String agentId, String title) {
@@ -345,7 +663,6 @@ public class MekoRestMcpClient implements MekoGateway {
             return cached;
         }
 
-        // First try listing an existing conversation if datapackId is present
         if (session.toolNames().contains("conversation_list")) {
             try {
                 Map<String, Object> listArgs = new LinkedHashMap<>();
@@ -354,7 +671,7 @@ public class MekoRestMcpClient implements MekoGateway {
                 }
                 listArgs.put("agent_id", agentId);
                 JsonNode existing = callTool(session, "conversation_list", listArgs);
-                String existingId = parseFirstUuid(existing);
+                String existingId = parseConversationId(existing, datapackId);
                 if (existingId != null) {
                     conversationCache.put(cacheKey, existingId);
                     return existingId;
@@ -375,7 +692,7 @@ public class MekoRestMcpClient implements MekoGateway {
             }
             JsonNode created = callTool(session, "conversation_create", createArgs);
             log.info("Meko conversation_create raw response: {}", truncateForLog(extractCombinedText(created)));
-            String convId = parseFirstUuid(created);
+            String convId = parseConversationId(created, datapackId);
             if (convId != null) {
                 conversationCache.put(cacheKey, convId);
                 return convId;
@@ -384,24 +701,34 @@ public class MekoRestMcpClient implements MekoGateway {
         return null;
     }
 
-    private String findUuidInNode(JsonNode node) {
+    private String findUuidInNode(JsonNode node, String excludedId) {
         if (node == null || node.isNull() || node.isMissingNode()) {
             return null;
         }
         if (node.isObject()) {
             String direct = firstNonBlank(node, "conversation_id", "conversationId", "id", "uuid");
-            if (direct != null && UUID_PATTERN.matcher(direct).matches()) {
+            if (direct != null
+                    && UUID_PATTERN.matcher(direct).matches()
+                    && (excludedId == null || !excludedId.equalsIgnoreCase(direct))) {
                 return direct;
             }
             for (var entry : node.properties()) {
-                String nested = findUuidInNode(entry.getValue());
+                String key = entry.getKey();
+                if ("datapack_id".equals(key)
+                        || "datapackId".equals(key)
+                        || "project_id".equals(key)
+                        || "langfuse_project_id".equals(key)
+                        || "user_id".equals(key)) {
+                    continue;
+                }
+                String nested = findUuidInNode(entry.getValue(), excludedId);
                 if (nested != null) {
                     return nested;
                 }
             }
         } else if (node.isArray()) {
             for (JsonNode item : node) {
-                String nested = findUuidInNode(item);
+                String nested = findUuidInNode(item, excludedId);
                 if (nested != null) {
                     return nested;
                 }
@@ -486,7 +813,6 @@ public class MekoRestMcpClient implements MekoGateway {
                     + extractCombinedText(result));
         }
 
-        // Meko sometimes returns application-level {"error": "..."} inside content text with isError=false
         JsonNode unwrapped = unwrapToolResultJson(result);
         if (unwrapped.isObject() && unwrapped.has("error") && !unwrapped.get("error").isNull()) {
             String errCode = unwrapped.get("error").asString("");

@@ -54,11 +54,14 @@ export default function ConsumerAssistantPage() {
 
   return (
     <div className="form-stack" style={{ gap: '1.5rem' }}>
-      <div>
-        <h1 style={{ marginBottom: '0.2rem' }}>Meko Context-Aware Shopping Assistant</h1>
-        <p style={{ margin: 0, color: 'var(--color-text-muted)' }}>
-          Remembers your farm preferences in Meko across sessions to recommend fresh in-stock produce.
-        </p>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+        <div>
+          <h1 style={{ marginBottom: '0.2rem' }}>Meko Context-Aware Shopping Assistant</h1>
+          <p style={{ margin: 0, color: 'var(--color-text-muted)' }}>
+            Combines your private PostgreSQL order/wishlist preferences with Meko shared seasonal supply context.
+          </p>
+        </div>
+        <span className="badge badge-green">Privacy Guardrail Active (Zero PII to Meko)</span>
       </div>
 
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
@@ -75,12 +78,12 @@ export default function ConsumerAssistantPage() {
             required
           />
           <FormField
-            label="Remember a Preference in Meko (Optional)"
+            label="Remember a Shopping Preference (Optional, PII-Sanitized)"
             name="preferenceNote"
             value={preferenceNote}
             onChange={(e) => setPreferenceNote(e.target.value)}
-            hint="Stored in your personal Meko Datapack so future queries adapt automatically"
-            placeholder="e.g. Always prefer organic produce from Karnataka farms"
+            hint="Do not include personal details; any emails, phones, or addresses are automatically redacted before Meko storage"
+            placeholder="e.g. Always prefer organic produce and seasonal millets"
           />
           <button type="submit" className="btn btn-primary" disabled={loading} style={{ alignSelf: 'flex-start' }}>
             {loading ? 'Searching Meko Context...' : 'Ask AgriConnect Assistant'}
@@ -93,7 +96,10 @@ export default function ConsumerAssistantPage() {
           <div className="card">
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.5rem' }}>
               <strong>Assistant Recommendation</strong>
-              <span className="badge badge-green">Meko Datapack: {result.datapackId}</span>
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                {result.piiSanitized && <span className="badge badge-green">PII Sanitized</span>}
+                <span className="badge badge-green">Meko Datapack: {result.datapackId}</span>
+              </div>
             </div>
             <p style={{ marginBottom: '0.75rem' }}>{result.reply}</p>
             {result.memorySaved && (
@@ -101,9 +107,29 @@ export default function ConsumerAssistantPage() {
                 Saved to Meko memory: {result.memorySaved}
               </div>
             )}
+            {result.postgresPreferences?.length > 0 && (
+              <div style={{ fontSize: '0.88rem', color: 'var(--color-text-muted)', marginBottom: '0.5rem' }}>
+                <strong>Private Preferences (PostgreSQL Only):</strong>
+                <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.1rem' }}>
+                  {result.postgresPreferences.map((pref, idx) => (
+                    <li key={idx}>{pref}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {result.knowledgeBaseHits?.length > 0 && (
+              <div style={{ fontSize: '0.88rem', color: 'var(--color-text-muted)', marginBottom: '0.5rem' }}>
+                <strong>Shared Meko Knowledge Base Context:</strong>
+                <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.1rem' }}>
+                  {result.knowledgeBaseHits.map((kb, idx) => (
+                    <li key={idx}>{kb}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {result.memoriesRecalled?.length > 0 && (
               <div style={{ fontSize: '0.88rem', color: 'var(--color-text-muted)' }}>
-                <strong>Recalled from Meko:</strong>
+                <strong>Recalled from Meko (`context_search`):</strong>
                 <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.1rem' }}>
                   {result.memoriesRecalled.map((mem, idx) => (
                     <li key={idx}>{mem}</li>

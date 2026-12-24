@@ -1,10 +1,12 @@
 package com.agriconnect.backend.controller;
 
 import com.agriconnect.backend.dto.CreateCampaignRequest;
+import com.agriconnect.backend.dto.FarmerDemandInsightsResponse;
 import com.agriconnect.backend.dto.MarketingCampaignResponse;
 import com.agriconnect.backend.dto.MekoStatusResponse;
 import com.agriconnect.backend.dto.RecordCampaignOutcomeRequest;
 import com.agriconnect.backend.service.AgenticMarketingService;
+import com.agriconnect.backend.service.ContextBridgeService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -25,14 +27,22 @@ import java.util.UUID;
 public class FarmerMarketingController {
 
     private final AgenticMarketingService agenticMarketingService;
+    private final ContextBridgeService contextBridgeService;
 
-    public FarmerMarketingController(AgenticMarketingService agenticMarketingService) {
+    public FarmerMarketingController(AgenticMarketingService agenticMarketingService,
+                                     ContextBridgeService contextBridgeService) {
         this.agenticMarketingService = agenticMarketingService;
+        this.contextBridgeService = contextBridgeService;
     }
 
     @GetMapping("/status")
     public MekoStatusResponse status() {
         return agenticMarketingService.getMekoStatus();
+    }
+
+    @GetMapping("/demand-insights")
+    public FarmerDemandInsightsResponse demandInsights(@AuthenticationPrincipal Jwt jwt) {
+        return contextBridgeService.getFarmerDemandInsights(UUID.fromString(jwt.getSubject()));
     }
 
     @GetMapping("/campaigns")

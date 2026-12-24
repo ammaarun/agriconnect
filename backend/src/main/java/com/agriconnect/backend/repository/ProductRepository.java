@@ -2,6 +2,7 @@ package com.agriconnect.backend.repository;
 
 import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.enums.ApprovalStatus;
+import com.agriconnect.backend.enums.FarmingType;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -20,6 +21,16 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpecificationExecutor<Product> {
+
+    interface CategorySupplyRow {
+        String getCategoryName();
+
+        FarmingType getFarmingType();
+
+        long getProductCount();
+
+        long getLowStockCount();
+    }
 
     @EntityGraph(attributePaths = {"farmer", "farmer.user", "category"})
     Optional<Product> findWithDetailsById(UUID id);
@@ -46,4 +57,20 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
     @EntityGraph(attributePaths = {"farmer", "farmer.user", "category"})
     List<Product> findTop5ByFarmerIdAndActiveTrueAndAvailableQuantityLessThanEqualOrderByAvailableQuantityAsc(
             UUID farmerId, BigDecimal threshold);
+
+    @Query("""
+            SELECT c.name AS categoryName,
+                   p.farmingType AS farmingType,
+                   COUNT(p.id) AS productCount,
+                   SUM(CASE WHEN p.availableQuantity <= :lowThreshold THEN 1 ELSE 0 END) AS lowStockCount
+            FROM Product p
+            JOIN p.category c
+            WHERE p.approvalStatus = :approved
+              AND p.active = true
+              AND c.active = true
+            GROUP BY c.name, p.farmingType
+            """)
+    List<CategorySupplyRow> summarizeSupplyByCategoryAndFarmingType(
+            @Param("approved") ApprovalStatus approved,
+            @Param("lowThreshold") BigDecimal lowThreshold);
 }

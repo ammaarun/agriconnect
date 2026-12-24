@@ -70,4 +70,49 @@ class MekoRestMcpClientTest {
                 """);
         assertThat(client.parseFirstUuid(convResponse)).isEqualTo("99999999-8888-7777-6666-555555555555");
     }
+
+    @Test
+    void parsesContextSearchAndKnowledgeBaseBucketsCleanly() throws Exception {
+        MekoRestMcpClient client = new MekoRestMcpClient(objectMapper, "https://mcp.mekodata.ai/mcp", "mko_tkn_test");
+
+        JsonNode contextSearchResult = objectMapper.readTree("""
+                {
+                  "content": [{
+                    "type": "text",
+                    "text": "{\\"conversation\\":[{\\"id\\":\\"c-1\\",\\"output\\":\\"Previously recommended fresh millets\\"}],\\"memory\\":[{\\"memory_id\\":\\"m-1\\",\\"memory\\":\\"Organic tomatoes preference noted\\"}],\\"knowledge_base\\":[{\\"document_id\\":\\"kb-1\\",\\"chunk\\":\\"Aggregated Demand: High demand for Organic Fruits across Karnataka\\",\\"match_type\\":\\"hybrid\\"}]}"
+                  }]
+                }
+                """);
+
+        MekoGateway.MekoContextSearchResult parsed = client.parseContextSearchResult(contextSearchResult);
+        assertThat(parsed.conversationHits()).hasSize(1);
+        assertThat(parsed.memoryHits()).hasSize(1);
+        assertThat(parsed.knowledgeBaseHits()).hasSize(1);
+        assertThat(parsed.knowledgeBaseHits().getFirst().matchType()).isEqualTo("hybrid");
+        assertThat(parsed.allTexts()).hasSize(3);
+        assertThat(parsed.allTexts().getFirst()).contains("Aggregated Demand");
+
+        JsonNode kbOnly = objectMapper.readTree("""
+                {
+                  "content": [{
+                    "type": "text",
+                    "text": "{\\"results\\":[{\\"document_id\\":\\"doc-99\\",\\"content\\":\\"Seasonal demand surge for leafy vegetables\\",\\"match_type\\":\\"semantic\\"}]}"
+                  }]
+                }
+                """);
+        List<MekoGateway.MekoContextHit> kbHits = client.parseKnowledgeBaseHits(kbOnly);
+        assertThat(kbHits).hasSize(1);
+        assertThat(kbHits.getFirst().id()).isEqualTo("doc-99");
+        assertThat(kbHits.getFirst().text()).contains("Seasonal demand surge");
+
+        JsonNode emptyConversationList = objectMapper.readTree("""
+                {
+                  "content": [{
+                    "type": "text",
+                    "text": "{\\"conversations\\":[],\\"datapack_id\\":\\"cd68a915-42d8-4d82-b12f-02b699d56c38\\",\\"has_more\\":false}"
+                  }]
+                }
+                """);
+        assertThat(client.parseConversationId(emptyConversationList, "cd68a915-42d8-4d82-b12f-02b699d56c38")).isNull();
+    }
 }

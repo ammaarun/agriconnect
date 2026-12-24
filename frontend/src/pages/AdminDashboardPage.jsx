@@ -4,6 +4,9 @@ import apiClient, { extractApiError, formatCurrency } from '../api/client';
 
 export default function AdminDashboardPage() {
   const [dashboard, setDashboard] = useState(null);
+  const [bridgeReport, setBridgeReport] = useState(null);
+  const [bridgeMsg, setBridgeMsg] = useState('');
+  const [bridgeBusy, setBridgeBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -14,6 +17,33 @@ export default function AdminDashboardPage() {
       .catch((err) => setErrorMsg(extractApiError(err, 'Could not load admin dashboard.').message))
       .finally(() => setLoading(false));
   }, []);
+
+  const handlePreviewBridge = async () => {
+    setBridgeMsg('');
+    setBridgeBusy(true);
+    try {
+      const { data } = await apiClient.get('/admin/context-bridge/preview');
+      setBridgeReport(data);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not preview Meko Context Bridge.').message);
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handlePublishBridge = async () => {
+    setBridgeMsg('');
+    setBridgeBusy(true);
+    try {
+      const { data } = await apiClient.post('/admin/context-bridge/publish');
+      setBridgeReport(data);
+      setBridgeMsg(`Published sanitized demand brief to Meko (${data.kbUploadStatus}).`);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not publish brief to Meko Knowledge Base.').message);
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
 
   if (loading) return <p role="status">Loading admin overview...</p>;
   if (errorMsg) return <div className="alert alert-error">{errorMsg}</div>;
@@ -80,6 +110,47 @@ export default function AdminDashboardPage() {
           </div>
         </div>
       </div>
+
+      <section className="card form-stack">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+          <div>
+            <h2 style={{ margin: 0 }}>AgriConnect Context Bridge (Meko Governance)</h2>
+            <p style={{ margin: '0.2rem 0 0', color: 'var(--color-text-muted)', fontSize: '0.9rem' }}>
+              Aggregate anonymized consumer demand (zero PII) and publish approved insights into Meko for Farmer Agents.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-outline" onClick={handlePreviewBridge} disabled={bridgeBusy}>
+              Preview Sanitized Brief
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handlePublishBridge} disabled={bridgeBusy}>
+              {bridgeBusy ? 'Syncing Meko...' : 'Approve & Publish to Meko KB'}
+            </button>
+          </div>
+        </div>
+
+        {bridgeMsg && <div className="alert alert-success">{bridgeMsg}</div>}
+
+        {bridgeReport && (
+          <div className="form-stack" style={{ gap: '0.75rem' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span className="badge badge-green">
+                PII Check: {bridgeReport.piiCheckPassed ? 'CLEAN (0 PII)' : `${bridgeReport.redactedFieldCount} Redacted`}
+              </span>
+              <span className="badge badge-orange">KB Status: {bridgeReport.kbUploadStatus}</span>
+              {bridgeReport.farmerDatapackId && (
+                <span className="badge badge-green">Farmer Datapack: {bridgeReport.farmerDatapackId}</span>
+              )}
+              {bridgeReport.consumerDatapackId && (
+                <span className="badge badge-green">Consumer Datapack: {bridgeReport.consumerDatapackId}</span>
+              )}
+            </div>
+            <pre style={{ margin: 0, padding: '0.85rem', background: 'var(--color-bg)', borderRadius: '8px', overflowX: 'auto', fontSize: '0.83rem' }}>
+              {bridgeReport.sanitizedMarkdownBrief}
+            </pre>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

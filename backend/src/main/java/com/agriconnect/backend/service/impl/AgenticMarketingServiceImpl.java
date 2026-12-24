@@ -19,22 +19,30 @@ import com.agriconnect.backend.repository.MekoContextLinkRepository;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.ProductSpecifications;
 import com.agriconnect.backend.service.AgenticMarketingService;
+import com.agriconnect.backend.service.DemandAggregationService;
 import com.agriconnect.backend.service.MekoGateway;
+import com.agriconnect.backend.service.PiiSanitizerService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
 public class AgenticMarketingServiceImpl implements AgenticMarketingService {
 
+    private static final Logger log = LoggerFactory.getLogger(AgenticMarketingServiceImpl.class);
     private static final String RESEARCH_AGENT_ID = "agriconnect-research-agent";
     private static final String COPY_AGENT_ID = "agriconnect-copy-agent";
     private static final String TRACE_AGENT_ID = "agriconnect-trace-agent";
@@ -45,19 +53,30 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
     private final MekoContextLinkRepository contextLinkRepository;
     private final MekoGateway mekoGateway;
     private final GeminiAdvisoryClient geminiClient;
+    private final PiiSanitizerService piiSanitizerService;
+    private final DemandAggregationService demandAggregationService;
+    private final String configuredFarmerDatapackId;
 
-    public AgenticMarketingServiceImpl(FarmerProfileRepository farmerProfileRepository,
-                                       ProductRepository productRepository,
-                                       MarketingCampaignRepository campaignRepository,
-                                       MekoContextLinkRepository contextLinkRepository,
-                                       MekoGateway mekoGateway,
-                                       GeminiAdvisoryClient geminiClient) {
+    public AgenticMarketingServiceImpl(
+            FarmerProfileRepository farmerProfileRepository,
+            ProductRepository productRepository,
+            MarketingCampaignRepository campaignRepository,
+            MekoContextLinkRepository contextLinkRepository,
+            MekoGateway mekoGateway,
+            GeminiAdvisoryClient geminiClient,
+            PiiSanitizerService piiSanitizerService,
+            DemandAggregationService demandAggregationService,
+            @Value("${app.meko.farmer-datapack-id:}") String configuredFarmerDatapackId) {
         this.farmerProfileRepository = farmerProfileRepository;
         this.productRepository = productRepository;
         this.campaignRepository = campaignRepository;
         this.contextLinkRepository = contextLinkRepository;
         this.mekoGateway = mekoGateway;
         this.geminiClient = geminiClient;
+        this.piiSanitizerService = piiSanitizerService;
+        this.demandAggregationService = demandAggregationService;
+        this.configuredFarmerDatapackId = configuredFarmerDatapackId != null
+                ? configuredFarmerDatapackId.trim() : "";
     }
 
     @Override
@@ -89,58 +108,99 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
                 .orElseThrow(() -> new ResourceNotFoundException("Farmer profile not found"));
 
         Product targetProduct = resolveTargetProduct(farmer, request.targetProductId());
-        MekoContextLink link = ensureFarmerContextLink(farmer);
+        Optional<MekoContextLink> linkOpt = resolveFarmerContextLink(farmer);
+        String datapackId = linkOpt.map(MekoContextLink::getDatapackId).orElse("");
+        String sanitizedObjective = piiSanitizerService.sanitize(request.objective());
 
         int cycleNumber = campaignRepository.countByFarmerId(farmer.getId()) + 1;
 
-        // 1. Research & Segmentation Agent: query Meko memory for prior cycle learnings
-        List<MekoGateway.MekoMemoryHit> recalled = mekoGateway.searchMemories(
-                link.getDatapackId(),
-                RESEARCH_AGENT_ID,
-                "campaign cycle outcome discount audience " + request.objective());
+        // 1. Research & Segmentation Agent: query Meko context_search (KB + memory) with resilient fallback
+        List<String> recalledTexts = new ArrayList<>();
+        int kbHitsCount = 0;
+        if (!datapackId.isBlank()) {
+            try {
+                MekoGateway.MekoContextSearchResult ctxResult = mekoGateway.contextSearch(
+                        datapackId,
+                        RESEARCH_AGENT_ID,
+                        "campaign cycle outcome discount audience consumer demand " + sanitizedObjective,
+                        "auto",
+                        5);
+                kbHitsCount = ctxResult.knowledgeBaseHits().size();
+                recalledTexts.addAll(ctxResult.allTexts());
+                if (recalledTexts.isEmpty()) {
+                    mekoGateway.searchMemories(
+                                    datapackId,
+                                    RESEARCH_AGENT_ID,
+                                    "campaign cycle outcome discount audience " + sanitizedObjective)
+                            .stream()
+                            .map(MekoGateway.MekoMemoryHit::text)
+                            .limit(3)
+                            .forEach(recalledTexts::add);
+                }
+            } catch (Exception ex) {
+                log.warn("Meko research fallback to PostgreSQL demand signals: {}", ex.getMessage());
+            }
+        }
 
-        String learningsUsed = recalled.isEmpty()
+        DemandAggregationService.DemandSnapshot demandSnapshot = demandAggregationService.buildAnonymizedDemandSnapshot();
+        if (recalledTexts.isEmpty() && !demandSnapshot.signals().isEmpty()) {
+            var top = demandSnapshot.signals().getFirst();
+            recalledTexts.add(String.format("Aggregated Demand Bridge: %s (%s) has %s demand (%d orders, %d wishlist)",
+                    top.categoryName(), top.farmingType(), top.demandStrength(), top.orderCount(), top.wishlistCount()));
+        }
+
+        String learningsUsed = recalledTexts.isEmpty()
                 ? "Initial Cycle: no prior campaign learnings in Meko datapack yet."
-                : recalled.stream().map(MekoGateway.MekoMemoryHit::text).limit(3)
-                        .collect(Collectors.joining(" | "));
+                : recalledTexts.stream().limit(3).collect(Collectors.joining(" | "));
 
         String targetSegment = chooseSegment(targetProduct, request, learningsUsed);
         BigDecimal recommendedDiscount = chooseDiscount(cycleNumber, learningsUsed, targetProduct);
 
         // 2. Copy & Offer Agent: produce grounded agricultural campaign copy (with optional Gemini enhancement)
         String campaignTitle = buildCampaignTitle(farmer, targetProduct, cycleNumber);
-        String promoMessage = buildCampaignCopy(farmer, targetProduct, request, targetSegment,
+        String promoMessage = buildCampaignCopy(farmer, targetProduct, sanitizedObjective, targetSegment,
                 recommendedDiscount, learningsUsed, cycleNumber);
 
+        String effectiveDatapackLabel = datapackId.isBlank() ? "local-postgres-fallback" : datapackId;
         String decisionTrace = buildDecisionTrace(
-                farmer, targetProduct, cycleNumber, targetSegment, recommendedDiscount, recalled, link.getDatapackId());
+                farmer, targetProduct, cycleNumber, targetSegment, recommendedDiscount,
+                recalledTexts.size(), kbHitsCount, effectiveDatapackLabel);
 
-        // 3. Trace & Learning Agent: persist rationale and generated strategy back into Meko
-        mekoGateway.addMemory(
-                link.getDatapackId(),
-                COPY_AGENT_ID,
-                String.format("Cycle %d generated for %s (%s): segment='%s', discount=%s%%, objective='%s'.",
-                        cycleNumber,
-                        farmer.getFarmName(),
-                        targetProduct != null ? targetProduct.getName() : "Full Farm Catalog",
-                        targetSegment,
-                        recommendedDiscount,
-                        request.objective().trim()),
-                Map.of("cycle", cycleNumber, "type", "campaign_plan"));
+        // 3. Trace & Learning Agent: persist rationale and generated strategy back into Meko (PII-sanitized)
+        String memoryPlan = piiSanitizerService.sanitize(String.format(
+                "Cycle %d generated for %s (%s): segment='%s', discount=%s%%, objective='%s'.",
+                cycleNumber,
+                farmer.getFarmName(),
+                targetProduct != null ? targetProduct.getName() : "Full Farm Catalog",
+                targetSegment,
+                recommendedDiscount,
+                sanitizedObjective));
 
-        mekoGateway.recordTrace(
-                link.getDatapackId(),
-                TRACE_AGENT_ID,
-                "Campaign-Cycle-" + cycleNumber,
-                "Objective: " + request.objective() + " | Prior Meko learnings: " + learningsUsed,
-                "Segment=" + targetSegment + ", Discount=" + recommendedDiscount + "%, Copy=" + campaignTitle);
+        if (!datapackId.isBlank()) {
+            try {
+                mekoGateway.addMemory(
+                        datapackId,
+                        COPY_AGENT_ID,
+                        memoryPlan,
+                        Map.of("cycle", cycleNumber, "type", "campaign_plan"));
+
+                mekoGateway.recordTrace(
+                        datapackId,
+                        TRACE_AGENT_ID,
+                        "Campaign-Cycle-" + cycleNumber,
+                        "Objective: " + sanitizedObjective + " | Meko context: " + piiSanitizerService.sanitize(learningsUsed),
+                        "Segment=" + targetSegment + ", Discount=" + recommendedDiscount + "%, Copy=" + campaignTitle);
+            } catch (Exception ex) {
+                log.warn("Meko trace/memory persistence fallback skipped: {}", ex.getMessage());
+            }
+        }
 
         MarketingCampaign campaign = new MarketingCampaign();
         campaign.setFarmer(farmer);
         campaign.setTargetProduct(targetProduct);
-        campaign.setMekoDatapackId(link.getDatapackId());
+        campaign.setMekoDatapackId(effectiveDatapackLabel);
         campaign.setCycleNumber(cycleNumber);
-        campaign.setObjective(request.objective().trim());
+        campaign.setObjective(sanitizedObjective);
         campaign.setTargetSegment(targetSegment);
         campaign.setCampaignTitle(campaignTitle);
         campaign.setPromoMessage(promoMessage);
@@ -167,12 +227,13 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
             throw new AccessDeniedException("You can only record outcomes for your own campaigns");
         }
 
+        String sanitizedNotes = piiSanitizerService.sanitize(request.outcomeNotes());
         campaign.setConversionsCount(request.conversionsCount());
         campaign.setRevenueImpact(request.revenueImpact());
-        campaign.setOutcomeNotes(request.outcomeNotes().trim());
+        campaign.setOutcomeNotes(sanitizedNotes);
         campaign.setStatus(CampaignStatus.COMPLETED);
 
-        String learningText = String.format(
+        String learningText = piiSanitizerService.sanitize(String.format(
                 "Cycle %d Outcome Learning (%s, segment=%s, discount=%s%%): %d conversions, INR %s revenue. Key takeaway: %s",
                 campaign.getCycleNumber(),
                 campaign.getTargetProduct() != null ? campaign.getTargetProduct().getName() : farmer.getFarmName(),
@@ -180,20 +241,27 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
                 campaign.getRecommendedDiscountPct(),
                 request.conversionsCount(),
                 request.revenueImpact(),
-                request.outcomeNotes().trim());
+                sanitizedNotes));
 
-        mekoGateway.addMemory(
-                campaign.getMekoDatapackId(),
-                TRACE_AGENT_ID,
-                learningText,
-                Map.of("cycle", campaign.getCycleNumber(), "kind", "campaign_outcome"));
+        String dpId = campaign.getMekoDatapackId();
+        if (dpId != null && !dpId.isBlank() && !"local-postgres-fallback".equals(dpId)) {
+            try {
+                mekoGateway.addMemory(
+                        dpId,
+                        TRACE_AGENT_ID,
+                        learningText,
+                        Map.of("cycle", campaign.getCycleNumber(), "kind", "campaign_outcome"));
 
-        mekoGateway.recordTrace(
-                campaign.getMekoDatapackId(),
-                TRACE_AGENT_ID,
-                "Campaign-Outcome-Cycle-" + campaign.getCycleNumber(),
-                "Recorded campaign outcome metrics",
-                learningText);
+                mekoGateway.recordTrace(
+                        dpId,
+                        TRACE_AGENT_ID,
+                        "Campaign-Outcome-Cycle-" + campaign.getCycleNumber(),
+                        "Recorded campaign outcome metrics",
+                        learningText);
+            } catch (Exception ex) {
+                log.warn("Meko outcome persistence fallback skipped: {}", ex.getMessage());
+            }
+        }
 
         return toResponse(campaignRepository.saveAndFlush(campaign));
     }
@@ -215,27 +283,45 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
         return product;
     }
 
-    private MekoContextLink ensureFarmerContextLink(FarmerProfile farmer) {
-        return contextLinkRepository.findByUserIdAndContextScope(
-                        farmer.getUser().getId(), MekoContextScope.FARM_MARKETING)
-                .orElseGet(() -> {
-                    String shortId = farmer.getId().toString().substring(0, 8);
-                    String datapackName = "agriconnect-farm-" + shortId;
-                    MekoGateway.MekoDatapackInfo info = mekoGateway.ensureDatapack(datapackName);
+    private Optional<MekoContextLink> resolveFarmerContextLink(FarmerProfile farmer) {
+        Optional<MekoContextLink> existing = contextLinkRepository.findByUserIdAndContextScope(
+                farmer.getUser().getId(), MekoContextScope.FARM_MARKETING);
+        if (existing.isPresent()) {
+            return existing;
+        }
+        try {
+            MekoGateway.MekoDatapackInfo info;
+            if (!configuredFarmerDatapackId.isBlank()) {
+                info = new MekoGateway.MekoDatapackInfo(
+                        configuredFarmerDatapackId,
+                        "agriconnect-farm-fd9c0875");
+            } else {
+                if (!mekoGateway.isConfigured()) {
+                    return Optional.empty();
+                }
+                String shortId = farmer.getId().toString().substring(0, 8);
+                info = mekoGateway.ensureDatapack("agriconnect-farm-" + shortId);
+                if (info == null || info.id() == null || info.id().isBlank()) {
+                    return Optional.empty();
+                }
+            }
 
-                    MekoContextLink link = new MekoContextLink();
-                    link.setUser(farmer.getUser());
-                    link.setContextScope(MekoContextScope.FARM_MARKETING);
-                    link.setDatapackId(info.id());
-                    link.setDatapackName(info.name());
-                    return contextLinkRepository.saveAndFlush(link);
-                });
+            MekoContextLink link = new MekoContextLink();
+            link.setUser(farmer.getUser());
+            link.setContextScope(MekoContextScope.FARM_MARKETING);
+            link.setDatapackId(info.id());
+            link.setDatapackName(info.name() != null ? info.name() : "agriconnect-farm");
+            return Optional.of(contextLinkRepository.saveAndFlush(link));
+        } catch (Exception ex) {
+            log.warn("Meko farmer datapack lookup fallback: {}", ex.getMessage());
+            return Optional.empty();
+        }
     }
 
     private String chooseSegment(Product product, CreateCampaignRequest request, String learnings) {
         String lowerLearnings = learnings.toLowerCase(Locale.ROOT);
         if (request.audienceHint() != null && !request.audienceHint().isBlank()) {
-            return request.audienceHint().trim();
+            return piiSanitizerService.sanitize(request.audienceHint());
         }
         if (lowerLearnings.contains("repeat") || lowerLearnings.contains("subscription")) {
             return "Repeat Farm-Fresh Subscribers & Loyal Households";
@@ -270,7 +356,7 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
 
     private String buildCampaignCopy(FarmerProfile farmer,
                                      Product product,
-                                     CreateCampaignRequest request,
+                                     String objective,
                                      String segment,
                                      BigDecimal discountPct,
                                      String learningsUsed,
@@ -283,9 +369,9 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
         String aiPrompt = String.format(
                 "Write a concise 2-3 sentence agricultural marketplace promotional message for '%s' in %s, %s.\n"
                         + "Product: %s\nObjective: %s\nTarget segment: %s\nSuggested offer: %s%% off\n"
-                        + "Cycle #%d learnings from Meko memory: %s\nKeep it warm, trustworthy, and specific.",
+                        + "Cycle #%d learnings & demand bridge from Meko: %s\nKeep it warm, trustworthy, and specific.",
                 farmer.getFarmName(), farmer.getCity(), farmer.getState(),
-                productSummary, request.objective(), segment, discountPct, cycleNumber, learningsUsed);
+                productSummary, objective, segment, discountPct, cycleNumber, learningsUsed);
 
         return geminiClient.generateText(aiPrompt).orElseGet(() -> String.format(
                 "Fresh from %s (%s, %s): Enjoy %s with %s%% direct-from-farm savings! "
@@ -296,7 +382,7 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
                 productSummary,
                 discountPct,
                 segment,
-                cycleNumber > 1 ? "Meko Cycle learnings" : "current seasonal harvest demand"));
+                cycleNumber > 1 ? "Meko Cycle learnings & demand context" : "current seasonal harvest demand"));
     }
 
     private String buildDecisionTrace(FarmerProfile farmer,
@@ -304,14 +390,16 @@ public class AgenticMarketingServiceImpl implements AgenticMarketingService {
                                       int cycleNumber,
                                       String segment,
                                       BigDecimal discountPct,
-                                      List<MekoGateway.MekoMemoryHit> recalled,
+                                      int recalledCount,
+                                      int kbHitsCount,
                                       String datapackId) {
         return String.format(
-                "1) ResearchAgent checked Meko datapack %s (%d memories recalled). "
+                "1) ResearchAgent queried Meko datapack %s (%d context hits, %d KB passages). "
                         + "2) CopyAgent targeted '%s' for %s (%s) with %s%% offer (Gemini active: %s). "
-                        + "3) TraceAgent persisted Cycle %d rationale and learnings to Meko.",
+                        + "3) TraceAgent persisted PII-sanitized Cycle %d rationale and learnings to Meko.",
                 datapackId,
-                recalled.size(),
+                recalledCount,
+                kbHitsCount,
                 segment,
                 product != null ? product.getName() : farmer.getFarmName(),
                 farmer.getCity(),

@@ -1,5 +1,6 @@
 package com.agriconnect.backend.service;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -21,6 +22,30 @@ public interface MekoGateway {
     record MekoMemoryHit(String id, String text) {
     }
 
+    record MekoContextHit(String source, String id, String text, String matchType) {
+    }
+
+    record MekoContextSearchResult(
+            List<MekoContextHit> conversationHits,
+            List<MekoContextHit> memoryHits,
+            List<MekoContextHit> knowledgeBaseHits
+    ) {
+        public List<String> allTexts() {
+            List<String> combined = new ArrayList<>();
+            knowledgeBaseHits.stream().map(MekoContextHit::text).forEach(combined::add);
+            memoryHits.stream().map(MekoContextHit::text).forEach(combined::add);
+            conversationHits.stream().map(MekoContextHit::text).forEach(combined::add);
+            return combined;
+        }
+
+        public boolean isEmpty() {
+            return conversationHits.isEmpty() && memoryHits.isEmpty() && knowledgeBaseHits.isEmpty();
+        }
+    }
+
+    record MekoKbUploadResult(String documentKey, boolean alreadyUploaded, String state, String message) {
+    }
+
     boolean isConfigured();
 
     MekoConnectionStatus checkConnection();
@@ -32,4 +57,32 @@ public interface MekoGateway {
     String addMemory(String datapackId, String agentId, String text, Map<String, Object> metadata);
 
     void recordTrace(String datapackId, String agentId, String title, String inputSummary, String outputSummary);
+
+    default MekoContextSearchResult contextSearch(String datapackId,
+                                                  String agentId,
+                                                  String query,
+                                                  String forceSource,
+                                                  int limit) {
+        return new MekoContextSearchResult(List.of(), List.of(), List.of());
+    }
+
+    default List<MekoContextHit> searchKnowledgeBase(String datapackId,
+                                                     String agentId,
+                                                     String query,
+                                                     int limit) {
+        return List.of();
+    }
+
+    default MekoKbUploadResult uploadKnowledgeBaseMarkdown(String datapackId,
+                                                             String agentId,
+                                                             String filename,
+                                                             String markdownContent) {
+        return new MekoKbUploadResult("", false, "SKIPPED", "Knowledge-base upload not implemented");
+    }
+
+    default String promoteMemoriesToKnowledgeBase(String datapackId,
+                                                  String agentId,
+                                                  List<String> memoryIds) {
+        return "";
+    }
 }

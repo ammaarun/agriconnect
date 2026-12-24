@@ -52,6 +52,7 @@
 html {
   font-size: 16px;
   scroll-behavior: smooth;
+  scroll-padding-top: calc(5.25rem + env(safe-area-inset-top, 0px));
 }
 
 body {
@@ -60,6 +61,7 @@ body {
   color: var(--color-text);
   background-color: var(--color-bg);
   line-height: 1.55;
+  overflow-wrap: break-word;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -76,6 +78,10 @@ p {
 
 a {
   color: var(--color-green-800);
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
 }
 
 img {
@@ -125,4 +131,21 @@ img {
 .page-shell {
   padding-block: 1.75rem 3.5rem;
   min-height: calc(100vh - 140px);
+  min-height: calc(100dvh - 140px);
+}
+
+@media (max-width: 480px) {
+  .container {
+    width: min(100% - 1.5rem, var(--max-width));
+  }
+
+  .page-shell {
+    padding-block: 1.25rem 3rem;
+  }
+}
+
+@media (max-width: 768px) {
+  html:has(.mobile-bottom-nav) {
+    scroll-padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
 }

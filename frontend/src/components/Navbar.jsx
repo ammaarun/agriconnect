@@ -130,7 +130,7 @@ export default function Navbar() {
       <div className="container header-inner">
         <Link to="/" className="brand-link">
           <span className="brand-mark" aria-hidden="true">AC</span>
-          <span>
+          <span className="brand-text-wrap">
             AgriConnect
             <span className="brand-subtitle">From Farmers to Your Doorstep</span>
           </span>

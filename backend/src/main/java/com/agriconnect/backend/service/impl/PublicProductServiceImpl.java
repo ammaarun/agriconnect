@@ -29,6 +29,8 @@ import java.util.UUID;
 @Service
 public class PublicProductServiceImpl implements PublicProductService {
 
+    private static final int MAX_SEARCH_LENGTH = 120;
+
     private final ProductRepository productRepository;
     private final ProductImageRepository productImageRepository;
     private final PublicProductMapper publicProductMapper;
@@ -58,6 +60,7 @@ public class PublicProductServiceImpl implements PublicProductService {
             int size,
             String sortBy,
             String sortDir) {
+        String normalizedSearch = normalizeAndValidateSearch(search);
         validatePriceRange(minPrice, maxPrice);
 
         Pageable pageable = PaginationUtil.createPageable(
@@ -66,7 +69,7 @@ public class PublicProductServiceImpl implements PublicProductService {
 
         Page<Product> result = productRepository.findAll(
                 ProductSpecifications.publicCatalog(
-                        search, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
+                        normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
                 pageable);
 
         List<UUID> productIds = result.getContent().stream()
@@ -98,6 +101,20 @@ public class PublicProductServiceImpl implements PublicProductService {
                 .toList();
 
         return publicProductMapper.toDetail(product, images);
+    }
+
+    private String normalizeAndValidateSearch(String search) {
+        if (search == null) {
+            return null;
+        }
+        String trimmed = search.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.length() > MAX_SEARCH_LENGTH) {
+            throw new BadRequestException("Search query must not exceed " + MAX_SEARCH_LENGTH + " characters");
+        }
+        return trimmed;
     }
 
     private void validatePriceRange(BigDecimal minPrice, BigDecimal maxPrice) {

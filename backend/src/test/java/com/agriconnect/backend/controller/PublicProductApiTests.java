@@ -182,6 +182,43 @@ class PublicProductApiTests {
     }
 
     @Test
+    void browseProducts_realTimeSearchSupportsPartialCaseInsensitiveCategoryAndValidation() throws Exception {
+        // Partial + case-insensitive product name match
+        mockMvc.perform(get("/api/products").param("search", "PhOnSo"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].name", hasItem("Alphonso Mango")));
+
+        // Partial + case-insensitive description match
+        mockMvc.perform(get("/api/products").param("search", "DRY-LAND"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].name", hasItem("Foxtail Millet")));
+
+        // Case-insensitive category name match (word "Grains" is not in Millet/Rice name or description)
+        mockMvc.perform(get("/api/products").param("search", "phase9 grains"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].name", hasItem("Foxtail Millet")))
+                .andExpect(jsonPath("$.content[*].name", hasItem("Indrayani Rice")))
+                .andExpect(jsonPath("$.content[*].name", not(hasItem("Alphonso Mango"))));
+
+        // Whitespace-only query behaves like empty unfiltered browse
+        mockMvc.perform(get("/api/products").param("search", "   "))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].name", hasItem("Alphonso Mango")))
+                .andExpect(jsonPath("$.content[*].name", hasItem("Foxtail Millet")));
+
+        // Zero matches returns empty page cleanly
+        mockMvc.perform(get("/api/products").param("search", "no-such-harvest-xyz-999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(0))
+                .andExpect(jsonPath("$.content.length()").value(0));
+
+        // Oversized query rejected with 400
+        String tooLong = "a".repeat(121);
+        mockMvc.perform(get("/api/products").param("search", tooLong))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void getProductDetails_approvedReturnsFarmerAndImages_unapprovedOrHiddenReturnsNotFound() throws Exception {
         mockMvc.perform(get("/api/products/{id}", inStockMango.getId()))
                 .andExpect(status().isOk())

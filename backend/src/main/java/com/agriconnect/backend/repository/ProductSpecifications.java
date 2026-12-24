@@ -59,7 +59,8 @@ public final class ProductSpecifications {
                 String pattern = "%" + escapeLike(search.trim().toLowerCase(Locale.ROOT)) + "%";
                 Predicate nameMatch = cb.like(cb.lower(root.get("name")), pattern, '\\');
                 Predicate descMatch = cb.like(cb.lower(cb.coalesce(root.get("description"), "")), pattern, '\\');
-                predicates.add(cb.or(nameMatch, descMatch));
+                Predicate categoryMatch = cb.like(cb.lower(cb.coalesce(root.get("category").get("name"), "")), pattern, '\\');
+                predicates.add(cb.or(nameMatch, descMatch, categoryMatch));
             }
             if (categoryId != null) {
                 predicates.add(cb.equal(root.get("category").get("id"), categoryId));

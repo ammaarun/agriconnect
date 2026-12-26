@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import apiClient, { extractApiError } from '../api/client';
+import { useCallback, useEffect, useState } from 'react';
+import apiClient, { extractApiError, formatDateTime } from '../api/client';
 import { useCart } from '../context/CartContext';
 import FormField from '../components/FormField';
 import ProductCard from '../components/ProductCard';
@@ -8,10 +8,93 @@ export default function ConsumerAssistantPage() {
   const { addToCart, addToWishlist } = useCart();
   const [prompt, setPrompt] = useState('');
   const [preferenceNote, setPreferenceNote] = useState('');
+  const [savedContext, setSavedContext] = useState(null);
+  const [contextForm, setContextForm] = useState({
+    farmingPreference: 'ANY',
+    budgetBand: 'STANDARD',
+    preferredCategories: '',
+    preferredUnits: '',
+    qualityTags: '',
+    note: '',
+  });
+  const [contextBusy, setContextBusy] = useState(false);
   const [result, setResult] = useState(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const loadContext = useCallback(async () => {
+    try {
+      const { data } = await apiClient.get('/consumer/assistant/context');
+      setSavedContext(data);
+      setContextForm({
+        farmingPreference: data.farmingPreference || 'ANY',
+        budgetBand: data.budgetBand || 'STANDARD',
+        preferredCategories: (data.preferredCategories || []).join(', '),
+        preferredUnits: (data.preferredUnits || []).join(', '),
+        qualityTags: (data.qualityTags || []).join(', '),
+        note: data.sanitizedNote || '',
+      });
+    } catch {
+      // Keep assistant usable even if optional context endpoint is unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    loadContext();
+  }, [loadContext]);
+
+  const splitList = (raw) =>
+    (raw || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const handleSaveContext = async (e) => {
+    e.preventDefault();
+    setStatusMsg('');
+    setErrorMsg('');
+    setContextBusy(true);
+    try {
+      const { data } = await apiClient.put('/consumer/assistant/context', {
+        farmingPreference: contextForm.farmingPreference,
+        budgetBand: contextForm.budgetBand,
+        preferredCategories: splitList(contextForm.preferredCategories),
+        preferredUnits: splitList(contextForm.preferredUnits),
+        qualityTags: splitList(contextForm.qualityTags),
+        note: contextForm.note.trim() || null,
+      });
+      setSavedContext(data);
+      setStatusMsg(`Saved private shopping context (v${data.version}, expires ${formatDateTime(data.expiresAt)}).`);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not update saved shopping context.').message);
+    } finally {
+      setContextBusy(false);
+    }
+  };
+
+  const handleClearContext = async () => {
+    setStatusMsg('');
+    setErrorMsg('');
+    setContextBusy(true);
+    try {
+      const { data } = await apiClient.delete('/consumer/assistant/context');
+      setSavedContext(data);
+      setContextForm({
+        farmingPreference: 'ANY',
+        budgetBand: 'STANDARD',
+        preferredCategories: '',
+        preferredUnits: '',
+        qualityTags: '',
+        note: '',
+      });
+      setStatusMsg('Cleared saved shopping context and rotated session link.');
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not clear saved shopping context.').message);
+    } finally {
+      setContextBusy(false);
+    }
+  };
 
   const handleAsk = async (e) => {
     e.preventDefault();
@@ -26,6 +109,7 @@ export default function ConsumerAssistantPage() {
       setResult(data);
       if (data.memorySaved) {
         setPreferenceNote('');
+        loadContext();
       }
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not reach Meko Shopping Assistant.').message);
@@ -66,6 +150,89 @@ export default function ConsumerAssistantPage() {
 
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
       {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      <section className="card form-stack">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div>
+            <h2 style={{ margin: 0 }}>Saved Shopping Context (Private PostgreSQL)</h2>
+            <p style={{ margin: '0.2rem 0 0', color: 'var(--color-text-muted)', fontSize: '0.88rem' }}>
+              Stored strictly in your account with automatic PII redaction and rolling expiry — never shared with other users.
+            </p>
+          </div>
+          {savedContext?.hasSavedContext && (
+            <span className="badge badge-green">
+              v{savedContext.version} &middot; Expires {formatDateTime(savedContext.expiresAt)}
+            </span>
+          )}
+        </div>
+        <form onSubmit={handleSaveContext} className="form-stack">
+          <div className="grid-3">
+            <FormField
+              label="Farming Preference"
+              name="farmingPreference"
+              as="select"
+              value={contextForm.farmingPreference}
+              onChange={(e) => setContextForm((p) => ({ ...p, farmingPreference: e.target.value }))}
+            >
+              <option value="ANY">Any Farming Practice</option>
+              <option value="ORGANIC">Organic</option>
+              <option value="NATURAL">Natural</option>
+              <option value="CONVENTIONAL">Conventional</option>
+            </FormField>
+            <FormField
+              label="Budget Band"
+              name="budgetBand"
+              as="select"
+              value={contextForm.budgetBand}
+              onChange={(e) => setContextForm((p) => ({ ...p, budgetBand: e.target.value }))}
+            >
+              <option value="VALUE">Value (Cost-Conscious)</option>
+              <option value="STANDARD">Standard</option>
+              <option value="PREMIUM">Premium Harvest</option>
+            </FormField>
+            <FormField
+              label="Preferred Units (CSV)"
+              name="preferredUnits"
+              value={contextForm.preferredUnits}
+              onChange={(e) => setContextForm((p) => ({ ...p, preferredUnits: e.target.value }))}
+              placeholder="KG, GRAM, LITRE, PACKET, PIECE"
+            />
+          </div>
+          <div className="grid-2">
+            <FormField
+              label="Preferred Categories (CSV)"
+              name="preferredCategories"
+              value={contextForm.preferredCategories}
+              onChange={(e) => setContextForm((p) => ({ ...p, preferredCategories: e.target.value }))}
+              placeholder="Fruits, Vegetables, Grains"
+            />
+            <FormField
+              label="Quality Tags (CSV)"
+              name="qualityTags"
+              value={contextForm.qualityTags}
+              onChange={(e) => setContextForm((p) => ({ ...p, qualityTags: e.target.value }))}
+              placeholder="pesticide-free, fresh-harvest"
+            />
+          </div>
+          <FormField
+            label="Private Shopping Note"
+            name="note"
+            value={contextForm.note}
+            onChange={(e) => setContextForm((p) => ({ ...p, note: e.target.value }))}
+            placeholder="e.g. Weekly organic family fruit basket"
+          />
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button type="submit" className="btn btn-outline" disabled={contextBusy}>
+              {contextBusy ? 'Saving...' : 'Save Context'}
+            </button>
+            {savedContext?.hasSavedContext && (
+              <button type="button" className="btn btn-outline" onClick={handleClearContext} disabled={contextBusy}>
+                Clear / Forget Context
+              </button>
+            )}
+          </div>
+        </form>
+      </section>
 
       <section className="card">
         <form onSubmit={handleAsk} className="form-stack">

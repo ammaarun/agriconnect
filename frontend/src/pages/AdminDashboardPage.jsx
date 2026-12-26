@@ -1,20 +1,33 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import apiClient, { extractApiError, formatCurrency } from '../api/client';
+import apiClient, { extractApiError, formatCurrency, formatDateTime } from '../api/client';
 
 export default function AdminDashboardPage() {
   const [dashboard, setDashboard] = useState(null);
   const [bridgeReport, setBridgeReport] = useState(null);
+  const [artifacts, setArtifacts] = useState([]);
   const [bridgeMsg, setBridgeMsg] = useState('');
   const [bridgeError, setBridgeError] = useState('');
   const [bridgeBusy, setBridgeBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const loadArtifacts = async () => {
+    try {
+      const { data } = await apiClient.get('/admin/context-bridge/artifacts');
+      setArtifacts(data || []);
+    } catch {
+      // Optional artifact list
+    }
+  };
+
   useEffect(() => {
     apiClient
       .get('/admin/dashboard')
-      .then((res) => setDashboard(res.data))
+      .then((res) => {
+        setDashboard(res.data);
+        loadArtifacts();
+      })
       .catch((err) => setErrorMsg(extractApiError(err, 'Could not load admin dashboard.').message))
       .finally(() => setLoading(false));
   }, []);
@@ -43,12 +56,34 @@ export default function AdminDashboardPage() {
       const succeeded = data.publishSucceeded === true
         || (data.kbUploadStatus && !/NOT_CONFIGURED|UNCONFIGURED|FAILED|SKIPPED|EMPTY/i.test(data.kbUploadStatus));
       if (succeeded) {
-        setBridgeMsg(`Published sanitized demand brief to Meko (${data.kbUploadStatus}).`);
+        setBridgeMsg(
+          data.idempotentReuse
+            ? `Current brief already matches active Meko KB artifact (${data.kbUploadStatus}).`
+            : `Published sanitized demand brief to Meko (${data.kbUploadStatus}).`,
+        );
       } else {
         setBridgeError(`Meko publish did not succeed (${data.kbUploadStatus}): ${data.privacyNote || 'Check Meko configuration and datapack status.'}`);
       }
+      loadArtifacts();
     } catch (err) {
       setBridgeError(extractApiError(err, 'Could not publish brief to Meko Knowledge Base.').message);
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handleExpireStale = async () => {
+    setBridgeMsg('');
+    setBridgeError('');
+    setBridgeBusy(true);
+    try {
+      const { data } = await apiClient.post('/admin/context-bridge/expire-stale');
+      setBridgeMsg(
+        `Reconciled Meko artifacts: marked=${data.markedExpiredCount}, deleted=${data.confirmedDeletedCount}, failed=${data.failedDeleteCount}, purgedPrefs=${data.purgedPreferencesCount}.`,
+      );
+      loadArtifacts();
+    } catch (err) {
+      setBridgeError(extractApiError(err, 'Could not reconcile stale Meko artifacts.').message);
     } finally {
       setBridgeBusy(false);
     }
@@ -135,6 +170,9 @@ export default function AdminDashboardPage() {
             <button type="button" className="btn btn-primary" onClick={handlePublishBridge} disabled={bridgeBusy}>
               {bridgeBusy ? 'Syncing Meko...' : 'Approve & Publish to Meko KB'}
             </button>
+            <button type="button" className="btn btn-outline" onClick={handleExpireStale} disabled={bridgeBusy}>
+              Expire / Reconcile Stale
+            </button>
           </div>
         </div>
 
@@ -148,6 +186,7 @@ export default function AdminDashboardPage() {
                 PII Check: {bridgeReport.piiCheckPassed ? 'CLEAN (0 PII)' : `${bridgeReport.redactedFieldCount} Redacted`}
               </span>
               <span className="badge badge-orange">KB Status: {bridgeReport.kbUploadStatus}</span>
+              {bridgeReport.idempotentReuse && <span className="badge badge-green">Idempotent Reuse</span>}
               {bridgeReport.farmerDatapackId && (
                 <span className="badge badge-green">Farmer Datapack: {bridgeReport.farmerDatapackId}</span>
               )}
@@ -158,6 +197,26 @@ export default function AdminDashboardPage() {
             <pre style={{ margin: 0, padding: '0.85rem', background: 'var(--color-bg)', borderRadius: '8px', overflowX: 'auto', fontSize: '0.83rem' }}>
               {bridgeReport.sanitizedMarkdownBrief}
             </pre>
+          </div>
+        )}
+
+        {artifacts.length > 0 && (
+          <div style={{ fontSize: '0.86rem', color: 'var(--color-text-muted)' }}>
+            <strong>Tracked Meko Context Artifacts ({artifacts.length})</strong>
+            <div style={{ display: 'grid', gap: '0.4rem', marginTop: '0.4rem' }}>
+              {artifacts.slice(0, 6).map((a) => (
+                <div key={a.id} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', padding: '0.45rem 0.65rem', background: 'var(--color-bg)', borderRadius: '6px' }}>
+                  <span>
+                    <code>{a.artifactKey}</code> ({a.artifactType} v{a.schemaVersion})
+                  </span>
+                  <span>
+                    <span className={`badge ${a.status === 'ACTIVE' ? 'badge-green' : 'badge-orange'}`}>{a.status}</span>{' '}
+                    {a.retryCount > 0 && `retries: ${a.retryCount} · `}
+                    exp: {formatDateTime(a.expiresAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </section>

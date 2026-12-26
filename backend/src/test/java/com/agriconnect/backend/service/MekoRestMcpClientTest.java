@@ -240,4 +240,130 @@ class MekoRestMcpClientTest {
         assertThat(recoveredSearch.knowledgeBaseHits().getFirst().text()).contains("Recovered search hit");
         assertThat(createCalls.get()).isEqualTo(2);
     }
+
+    @Test
+    void supportsTrackedMemoryAddListUpdateDeleteAndKbDocumentDeleteWithConversationPropagation() {
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://mcp.mekodata.ai/mcp");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        AtomicInteger deleteKbCalls = new AtomicInteger(0);
+
+        server.expect(manyTimes(), requestTo("https://mcp.mekodata.ai/mcp"))
+                .andExpect(header("Authorization", "Bearer mko_tkn_test"))
+                .andRespond(request -> {
+                    String body = request.getBody().toString();
+                    if (body.contains("\"method\":\"initialize\"")) {
+                        var resp = withSuccess("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                        resp.getHeaders().add("Mcp-Session-Id", "sess-lc");
+                        return resp;
+                    }
+                    if (body.contains("\"method\":\"notifications/initialized\"")) {
+                        return withSuccess("{}", MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"method\":\"tools/list\"")) {
+                        String toolsJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":["
+                                + "{\"name\":\"conversation_create\"},"
+                                + "{\"name\":\"memory_add\"},"
+                                + "{\"name\":\"memory_get_all\"},"
+                                + "{\"name\":\"memory_update\"},"
+                                + "{\"name\":\"memory_delete_by_id\"},"
+                                + "{\"name\":\"knowledgebase_delete_document\"}"
+                                + "]}}";
+                        return withSuccess(toolsJson, MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"conversation_create\"")) {
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"e1112222333344445555666677778888\\\"}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"memory_add\"")) {
+                        assertThat(body).contains("conv-preferred-001");
+                        assertThat(body).contains("farm-abc");
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"memory_id\\\":\\\"mem-101\\\"}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"memory_update\"")) {
+                        assertThat(body).contains("mem-101");
+                        assertThat(body).contains("Updated learning text");
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"memory_id\\\":\\\"mem-101\\\",\\\"status\\\":\\\"updated\\\"}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"memory_get_all\"")) {
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"memories\\\":[{\\\"memory_id\\\":\\\"mem-101\\\",\\\"text\\\":\\\"Updated learning text\\\"}]}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"memory_delete_by_id\"")) {
+                        if (body.contains("mem-missing")) {
+                            return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":\\\"not_found\\\",\\\"detail\\\":\\\"Memory not found\\\"}\"}]}}",
+                                    MediaType.APPLICATION_JSON).createResponse(request);
+                        }
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"deleted\\\":true}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    if (body.contains("\"name\":\"knowledgebase_delete_document\"")) {
+                        int n = deleteKbCalls.incrementAndGet();
+                        if (n == 1) {
+                            // First attempt sees stale preferred conversation id -> refreshes conversation_id cleanly
+                            assertThat(body).contains("conv-stale-999");
+                            return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":\\\"conversation_not_found\\\",\\\"detail\\\":\\\"Stored chat expired\\\"}\"}]}}",
+                                    MediaType.APPLICATION_JSON).createResponse(request);
+                        }
+                        assertThat(body).contains("e1112222333344445555666677778888");
+                        assertThat(body).contains("doc-555");
+                        return withSuccess("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"deleted\\\":true}\"}]}}",
+                                MediaType.APPLICATION_JSON).createResponse(request);
+                    }
+                    throw new AssertionError("Unexpected MCP body: " + body);
+                });
+
+        MekoRestMcpClient client = new MekoRestMcpClient(
+                objectMapper,
+                builder.build(),
+                "https://mcp.mekodata.ai/mcp",
+                "mko_tkn_test",
+                "0a2c5d13-e487-44c6-86aa-4ddf901659fd",
+                "cd68a915-42d8-4d82-b12f-02b699d56c38");
+
+        var added = client.addMemoryTracked(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38",
+                "farm-abc",
+                "conv-preferred-001",
+                "Initial plan",
+                java.util.Map.of("schemaVersion", "2.0"));
+        assertThat(added.memoryId()).isEqualTo("mem-101");
+        assertThat(added.conversationId()).isEqualTo("conv-preferred-001");
+
+        var updated = client.updateMemory(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38",
+                "farm-abc",
+                "conv-preferred-001",
+                "mem-101",
+                "Updated learning text");
+        assertThat(updated.memoryId()).isEqualTo("mem-101");
+
+        var all = client.listMemories(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38",
+                "farm-abc",
+                "conv-preferred-001",
+                1, 20);
+        assertThat(all).hasSize(1);
+        assertThat(all.getFirst().id()).isEqualTo("mem-101");
+
+        var delOk = client.deleteMemory(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38", "farm-abc", "conv-preferred-001", "mem-101");
+        assertThat(delOk.deleted()).isTrue();
+        assertThat(delOk.state()).isEqualTo("DELETED");
+
+        var delMissing = client.deleteMemory(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38", "farm-abc", "conv-preferred-001", "mem-missing");
+        assertThat(delMissing.deleted()).isFalse();
+        assertThat(delMissing.alreadyAbsent()).isTrue();
+        assertThat(delMissing.state()).isEqualTo("ALREADY_ABSENT");
+
+        var delKbRecovered = client.deleteKnowledgeBaseDocument(
+                "cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-context-bridge", "conv-stale-999", "doc-555");
+        assertThat(delKbRecovered.deleted()).isTrue();
+        assertThat(delKbRecovered.conversationId()).isEqualTo("e1112222333344445555666677778888");
+        assertThat(deleteKbCalls.get()).isEqualTo(2);
+    }
 }

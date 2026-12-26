@@ -19,13 +19,17 @@ import com.agriconnect.backend.repository.CategoryRepository;
 import com.agriconnect.backend.repository.ConsumerProfileRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
 import com.agriconnect.backend.repository.MarketingCampaignRepository;
+import com.agriconnect.backend.repository.MekoContextArtifactRepository;
 import com.agriconnect.backend.repository.MekoContextLinkRepository;
 import com.agriconnect.backend.repository.OrderItemRepository;
 import com.agriconnect.backend.repository.ProductImageRepository;
 import com.agriconnect.backend.repository.ProductRepository;
+import com.agriconnect.backend.repository.SearchTopicDailyCountRepository;
+import com.agriconnect.backend.repository.UserContextPreferenceRepository;
 import com.agriconnect.backend.repository.UserRepository;
 import com.agriconnect.backend.repository.WishlistItemRepository;
 import com.agriconnect.backend.repository.WishlistRepository;
+import com.agriconnect.backend.service.ContextIdentityService;
 import com.agriconnect.backend.service.DemandAggregationService;
 import com.agriconnect.backend.service.MekoGateway;
 import com.agriconnect.backend.service.PiiSanitizerService;
@@ -50,10 +54,13 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -62,13 +69,17 @@ import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -102,7 +113,15 @@ class MekoIntegrationApiTests {
     @Autowired
     private MekoContextLinkRepository contextLinkRepository;
     @Autowired
+    private MekoContextArtifactRepository contextArtifactRepository;
+    @Autowired
+    private UserContextPreferenceRepository userContextPreferenceRepository;
+    @Autowired
+    private SearchTopicDailyCountRepository searchTopicDailyCountRepository;
+    @Autowired
     private MarketingCampaignRepository campaignRepository;
+    @Autowired
+    private ContextIdentityService contextIdentityService;
     @Autowired
     private OrderItemRepository orderItemRepository;
     @Autowired
@@ -213,6 +232,10 @@ class MekoIntegrationApiTests {
                 .thenReturn(List.of(new MekoGateway.MekoMemoryHit(
                         "mem-1", "Cycle 1 Outcome Learning: price discount drove repeat orders")));
         when(mekoGateway.addMemory(anyString(), anyString(), anyString(), anyMap())).thenReturn("ok");
+        when(mekoGateway.addMemoryTracked(anyString(), anyString(), nullable(String.class), anyString(), anyMap()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-1", "conv-farm-1", "farm-key", "ok"));
+        when(mekoGateway.updateMemory(anyString(), anyString(), nullable(String.class), anyString(), anyString()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-1", "conv-farm-1", "farm-key", "updated"));
 
         // Cycle 1
         String cycle1Resp = mockMvc.perform(post("/api/farmer/marketing/campaigns/generate")
@@ -335,7 +358,11 @@ class MekoIntegrationApiTests {
                 .thenReturn(new MekoGateway.MekoDatapackInfo("cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farm-fd9c0875"));
         when(mekoGateway.uploadKnowledgeBaseMarkdown(anyString(), anyString(), anyString(), anyString()))
                 .thenReturn(new MekoGateway.MekoKbUploadResult("kb-doc-1", false, "INDEXING", "Uploaded"));
+        when(mekoGateway.uploadKnowledgeBaseMarkdownTracked(anyString(), anyString(), nullable(String.class), anyString(), anyString()))
+                .thenReturn(new MekoGateway.MekoKbUploadResult("kb-doc-1", false, "INDEXING", "Uploaded", "doc-kb-1", "conv-bridge-1"));
         when(mekoGateway.addMemory(anyString(), anyString(), anyString(), anyMap())).thenReturn("mem-ok");
+        when(mekoGateway.addMemoryTracked(anyString(), anyString(), nullable(String.class), anyString(), anyMap()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-bridge-1", "conv-bridge-1", "agriconnect-context-bridge", "ok"));
         when(mekoGateway.contextSearch(anyString(), anyString(), anyString(), anyString(), anyInt()))
                 .thenReturn(new MekoGateway.MekoContextSearchResult(
                         List.of(),
@@ -380,6 +407,8 @@ class MekoIntegrationApiTests {
         when(mekoGateway.ensureDatapack(anyString()))
                 .thenReturn(new MekoGateway.MekoDatapackInfo("cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farm-fd9c0875"));
         when(mekoGateway.uploadKnowledgeBaseMarkdown(anyString(), anyString(), anyString(), anyString()))
+                .thenThrow(new InvalidStateException("Meko upload temporarily unavailable"));
+        when(mekoGateway.uploadKnowledgeBaseMarkdownTracked(anyString(), anyString(), nullable(String.class), anyString(), anyString()))
                 .thenThrow(new InvalidStateException("Meko upload temporarily unavailable"));
 
         // Ensure farmer has linked datapack
@@ -468,6 +497,10 @@ class MekoIntegrationApiTests {
                         List.of(new MekoGateway.MekoContextHit("memory", "m-other", "Should not surface to shared consumer", "memory")),
                         List.of(new MekoGateway.MekoContextHit("knowledge_base", "kb-1", "Seasonal organic mango harvest active", "hybrid"))));
         when(mekoGateway.addMemory(anyString(), anyString(), anyString(), anyMap())).thenReturn("ok");
+        when(mekoGateway.addMemoryTracked(anyString(), anyString(), nullable(String.class), anyString(), anyMap()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-1", "conv-farm-1", "farm-key", "ok"));
+        when(mekoGateway.updateMemory(anyString(), anyString(), nullable(String.class), anyString(), anyString()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-1", "conv-farm-1", "farm-key", "updated"));
 
         ConsumerAssistantServiceImpl configuredConsumerService = new ConsumerAssistantServiceImpl(
                 userRepository, contextLinkRepository, productRepository, productImageRepository,
@@ -497,5 +530,288 @@ class MekoIntegrationApiTests {
         assertThat(farmerCampaign.mekoDatapackId()).isEqualTo(configuredFarmerDp);
         verify(mekoGateway).contextSearch(
                 eq(configuredFarmerDp), anyString(), anyString(), eq("auto"), anyInt());
+    }
+
+    @Test
+    void consumerContextLifecycleIsPrivateSanitizedAndIsolatedAcrossUsers() throws Exception {
+        User otherConsumer = new User();
+        otherConsumer.setEmail("other-consumer-" + UUID.randomUUID() + "@test.com");
+        otherConsumer.setPasswordHash("hash");
+        otherConsumer.setFullName("Other Consumer");
+        otherConsumer.setRole(Role.CONSUMER);
+        otherConsumer = userRepository.saveAndFlush(otherConsumer);
+        ConsumerProfile otherProfile = new ConsumerProfile();
+        otherProfile.setUser(otherConsumer);
+        consumerProfileRepository.saveAndFlush(otherProfile);
+
+        when(mekoGateway.isConfigured()).thenReturn(true);
+        when(mekoGateway.ensureDatapack(anyString()))
+                .thenReturn(new MekoGateway.MekoDatapackInfo("0a2c5d13-e487-44c6-86aa-4ddf901659fd", "agriconnect-consumer-c5b07f35"));
+
+        // Consumer A saves structured context containing PII injection -> redacted & stored in PostgreSQL only
+        mockMvc.perform(put("/api/consumer/assistant/context")
+                        .with(jwtFor(consumerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "farmingPreference": "ORGANIC",
+                                  "budgetBand": "VALUE",
+                                  "preferredCategories": ["Meko Fruits"],
+                                  "preferredUnits": ["KG"],
+                                  "qualityTags": ["pesticide-free"],
+                                  "note": "Call me at 9876543210 or email buyer@secret.com for fresh harvest"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasSavedContext").value(true))
+                .andExpect(jsonPath("$.farmingPreference").value("ORGANIC"))
+                .andExpect(jsonPath("$.budgetBand").value("VALUE"))
+                .andExpect(jsonPath("$.preferredUnits[0]").value("KG"))
+                .andExpect(jsonPath("$.sanitizedNote", not(containsString("9876543210"))))
+                .andExpect(jsonPath("$.sanitizedNote", not(containsString("buyer@secret.com"))))
+                .andExpect(jsonPath("$.privateToAccount").value(true));
+
+        // Update bumps version cleanly
+        mockMvc.perform(put("/api/consumer/assistant/context")
+                        .with(jwtFor(consumerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "farmingPreference": "ORGANIC",
+                                  "budgetBand": "STANDARD",
+                                  "preferredCategories": ["Meko Fruits"],
+                                  "preferredUnits": ["KG"],
+                                  "qualityTags": ["pesticide-free", "fresh-harvest"],
+                                  "note": "Weekend organic boxes"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(2));
+
+        // Negative privacy test: Consumer B NEVER sees Consumer A's saved preferences
+        mockMvc.perform(get("/api/consumer/assistant/context").with(jwtFor(otherConsumer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasSavedContext").value(false))
+                .andExpect(jsonPath("$.qualityTags", hasSize(0)))
+                .andExpect(jsonPath("$.sanitizedNote").isEmpty());
+
+        // Consumer A clears/forgets context cleanly
+        mockMvc.perform(delete("/api/consumer/assistant/context").with(jwtFor(consumerUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasSavedContext").value(false))
+                .andExpect(jsonPath("$.version").value(0));
+
+        // Negative RBAC & validation tests
+        mockMvc.perform(get("/api/consumer/assistant/context")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/consumer/assistant/context").with(jwtFor(farmerUser))).andExpect(status().isForbidden());
+        mockMvc.perform(put("/api/consumer/assistant/context")
+                        .with(jwtFor(consumerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                { "preferredUnits": ["INVALID_UNIT"] }
+                                """))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void farmerContextUsesHmacIsolationCapsDiscountUpdatesInPlaceAndDeletesOnReset() throws Exception {
+        User farmerBUser = new User();
+        farmerBUser.setEmail("farmer-b-" + UUID.randomUUID() + "@test.com");
+        farmerBUser.setPasswordHash("hash");
+        farmerBUser.setFullName("Farmer B");
+        farmerBUser.setRole(Role.FARMER);
+        farmerBUser = userRepository.saveAndFlush(farmerBUser);
+
+        FarmerProfile farmerB = new FarmerProfile();
+        farmerB.setUser(farmerBUser);
+        farmerB.setFarmName("Sahyadri Honey Farm");
+        farmerB.setAddressLine("Secret Lane 99");
+        farmerB.setPincode("560099");
+        farmerB.setState("Karnataka");
+        farmerB.setApprovalStatus(ApprovalStatus.APPROVED);
+        farmerProfileRepository.saveAndFlush(farmerB);
+
+        when(mekoGateway.isConfigured()).thenReturn(true);
+        when(mekoGateway.ensureDatapack(anyString()))
+                .thenReturn(new MekoGateway.MekoDatapackInfo("cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farm-fd9c0875"));
+        when(mekoGateway.contextSearch(anyString(), anyString(), anyString(), anyString(), anyInt()))
+                .thenReturn(new MekoGateway.MekoContextSearchResult(List.of(), List.of(), List.of()));
+        when(mekoGateway.searchMemories(anyString(), anyString(), anyString()))
+                .thenReturn(List.of(new MekoGateway.MekoMemoryHit("mem-1", "price discount boosted repeat buyers")));
+        when(mekoGateway.addMemoryTracked(anyString(), anyString(), nullable(String.class), anyString(), anyMap()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-cycle-1", "conv-farm-iso", "farm-scope", "ok"));
+        when(mekoGateway.updateMemory(anyString(), anyString(), nullable(String.class), eq("mem-farm-cycle-1"), anyString()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-farm-cycle-1", "conv-farm-iso", "farm-scope", "updated"));
+        when(mekoGateway.deleteMemory(anyString(), anyString(), anyString(), eq("mem-farm-cycle-1")))
+                .thenReturn(new MekoGateway.MekoDeleteResult(true, false, "conv-farm-iso", "DELETED", "Deleted"));
+
+        // Configure Farmer A context with 7% margin cap
+        String ctxAJson = mockMvc.perform(put("/api/farmer/marketing/context")
+                        .with(jwtFor(farmerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "targetSegmentHint": "Weekend Organic Buyers",
+                                  "maxAcceptableDiscountPct": 7.00,
+                                  "seasonalFocus": "Summer Mango Harvest",
+                                  "note": "Do not expose owner email farmer@secret.com"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.opaqueAgentKey").value(org.hamcrest.Matchers.startsWith("farm-")))
+                .andExpect(jsonPath("$.sanitizedNote", not(containsString("farmer@secret.com"))))
+                .andReturn().getResponse().getContentAsString();
+        String keyA = objectMapper.readTree(ctxAJson).path("opaqueAgentKey").asString();
+
+        // Farmer B gets a distinct opaque key and zero leakage of street/pincode/Farmer A hints
+        String ctxBJson = mockMvc.perform(get("/api/farmer/marketing/context").with(jwtFor(farmerBUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.coarseRegion").value("Karnataka"))
+                .andExpect(jsonPath("$.coarseRegion", not(containsString("Secret Lane 99"))))
+                .andReturn().getResponse().getContentAsString();
+        String keyB = objectMapper.readTree(ctxBJson).path("opaqueAgentKey").asString();
+        assertThat(keyB).isNotEqualTo(keyA);
+
+        // Generate campaign under Farmer A -> capped at 7.00% despite Meko memory suggesting 12.00%
+        String cResp = mockMvc.perform(post("/api/farmer/marketing/campaigns/generate")
+                        .with(jwtFor(farmerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "targetProductId": "%s",
+                                  "objective": "Protect margin on Cycle 1 mango campaign"
+                                }
+                                """.formatted(organicMango.getId())))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.recommendedDiscountPct").value(7.00))
+                .andReturn().getResponse().getContentAsString();
+        String campaignId = objectMapper.readTree(cResp).path("id").asString();
+
+        verify(mekoGateway).addMemoryTracked(
+                eq("cd68a915-42d8-4d82-b12f-02b699d56c38"),
+                eq(keyA),
+                nullable(String.class),
+                argThat(t -> !t.contains(farmerUser.getEmail())),
+                anyMap());
+
+        // Recording outcome updates tracked Meko memory IN PLACE via memory_update and withholds raw INR revenue
+        mockMvc.perform(post("/api/farmer/marketing/campaigns/" + campaignId + "/outcome")
+                        .with(jwtFor(farmerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "conversionsCount": 25,
+                                  "revenueImpact": 9450.00,
+                                  "outcomeNotes": "Strong repeat rate from Weekend Buyers"
+                                }
+                                """))
+                .andExpect(status().isOk());
+
+        verify(mekoGateway).updateMemory(
+                eq("cd68a915-42d8-4d82-b12f-02b699d56c38"),
+                eq(keyA),
+                eq("conv-farm-iso"),
+                eq("mem-farm-cycle-1"),
+                argThat(t -> !t.contains("9450") && t.contains("HIGH_CONVERSION")));
+
+        // Negative RBAC: Farmer B cannot record outcome for Farmer A's campaign or access admin artifacts
+        mockMvc.perform(post("/api/farmer/marketing/campaigns/" + campaignId + "/outcome")
+                        .with(jwtFor(farmerBUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                { "conversionsCount": 1, "revenueImpact": 10.00, "outcomeNotes": "Tamper attempt" }
+                                """))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/admin/context-bridge/expire-stale").with(jwtFor(farmerUser)))
+                .andExpect(status().isForbidden());
+
+        // Resetting Farmer A context rotates HMAC key AND deletes Meko memory using stored conversation_id
+        mockMvc.perform(delete("/api/farmer/marketing/context").with(jwtFor(farmerUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rotationNonce").value(2))
+                .andExpect(jsonPath("$.opaqueAgentKey", not(org.hamcrest.Matchers.equalTo(keyA))));
+
+        verify(mekoGateway).deleteMemory(
+                eq("cd68a915-42d8-4d82-b12f-02b699d56c38"),
+                eq(keyA),
+                eq("conv-farm-iso"),
+                eq("mem-farm-cycle-1"));
+    }
+
+    @Test
+    void contextBridgeEnforcesKAnonymityPublishesIdempotentlyAndReconcilesExpiredDocs() throws Exception {
+        // Seed ONLY 1 consumer wishlist -> below minDistinctConsumers=3 and minDistinctFarms=2
+        Wishlist wishlist = new Wishlist();
+        wishlist.setUser(consumerUser);
+        wishlist = wishlistRepository.saveAndFlush(wishlist);
+        WishlistItem wi = new WishlistItem();
+        wi.setWishlist(wishlist);
+        wi.setProduct(organicMango);
+        wishlistItemRepository.saveAndFlush(wi);
+
+        when(mekoGateway.isConfigured()).thenReturn(true);
+        when(mekoGateway.ensureDatapack(anyString()))
+                .thenReturn(new MekoGateway.MekoDatapackInfo("cd68a915-42d8-4d82-b12f-02b699d56c38", "agriconnect-farm-fd9c0875"));
+        when(mekoGateway.uploadKnowledgeBaseMarkdownTracked(anyString(), anyString(), nullable(String.class), anyString(), anyString()))
+                .thenReturn(new MekoGateway.MekoKbUploadResult("kb-v2-key", false, "INDEXING", "Uploaded", "doc-v2-1", "conv-bridge-1"));
+        when(mekoGateway.addMemoryTracked(anyString(), anyString(), nullable(String.class), anyString(), anyMap()))
+                .thenReturn(new MekoGateway.MekoMemoryMutationResult("mem-bridge-1", "conv-bridge-1", "agriconnect-context-bridge", "ok"));
+        when(mekoGateway.deleteKnowledgeBaseDocument(anyString(), anyString(), eq("conv-bridge-1"), eq("doc-v2-1")))
+                .thenReturn(new MekoGateway.MekoDeleteResult(true, false, "conv-bridge-1", "DELETED", "Deleted"));
+
+        // Seed farmer context link for fallback datapack resolution
+        mockMvc.perform(post("/api/farmer/marketing/campaigns/generate")
+                        .with(jwtFor(farmerUser))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "targetProductId": "%s",
+                                  "objective": "Seed link for k-anonymity test"
+                                }
+                                """.formatted(organicMango.getId())))
+                .andExpect(status().isCreated());
+
+        // 1. Preview suppresses low-contributor granular counts
+        mockMvc.perform(get("/api/admin/context-bridge/preview").with(jwtFor(adminUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.demandSignals[0].privacySuppressed").value(true))
+                .andExpect(jsonPath("$.demandSignals[0].demandStrength").value("SUPPRESSED_LOW_K"))
+                .andExpect(jsonPath("$.demandSignals[0].wishlistCount").value(0));
+
+        // 2. First publish uploads once
+        mockMvc.perform(post("/api/admin/context-bridge/publish").with(jwtFor(adminUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.publishSucceeded").value(true))
+                .andExpect(jsonPath("$.idempotentReuse").value(false));
+
+        // 3. Second publish on unchanged demand is idempotent (no duplicate KB upload)
+        mockMvc.perform(post("/api/admin/context-bridge/publish").with(jwtFor(adminUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.publishSucceeded").value(true))
+                .andExpect(jsonPath("$.idempotentReuse").value(true))
+                .andExpect(jsonPath("$.kbUploadStatus").value("ALREADY_CURRENT_IDEMPOTENT"));
+
+        verify(mekoGateway, times(1)).uploadKnowledgeBaseMarkdownTracked(
+                anyString(), anyString(), nullable(String.class), anyString(), anyString());
+
+        // 4. Mark tracked KB artifact expired -> manual reconcile calls knowledgebase_delete_document using stored conversation_id
+        var kbArtifacts = contextArtifactRepository.findAll().stream()
+                .filter(a -> a.getArtifactType() == com.agriconnect.backend.enums.MekoArtifactType.KB_DOCUMENT)
+                .toList();
+        assertThat(kbArtifacts).hasSize(1);
+        var kbArtifact = kbArtifacts.getFirst();
+        kbArtifact.setExpiresAt(Instant.now().minus(1, ChronoUnit.HOURS));
+        contextArtifactRepository.saveAndFlush(kbArtifact);
+
+        mockMvc.perform(post("/api/admin/context-bridge/expire-stale").with(jwtFor(adminUser)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.markedExpiredCount").value(1))
+                .andExpect(jsonPath("$.confirmedDeletedCount").value(1));
+
+        verify(mekoGateway).deleteKnowledgeBaseDocument(
+                eq("cd68a915-42d8-4d82-b12f-02b699d56c38"),
+                eq("agriconnect-context-bridge"),
+                eq("conv-bridge-1"),
+                eq("doc-v2-1"));
     }
 }

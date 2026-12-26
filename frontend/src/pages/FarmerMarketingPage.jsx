@@ -6,6 +6,16 @@ import StatusBadge from '../components/StatusBadge';
 export default function FarmerMarketingPage() {
   const [mekoStatus, setMekoStatus] = useState(null);
   const [demandInsights, setDemandInsights] = useState(null);
+  const [farmContext, setFarmContext] = useState(null);
+  const [contextForm, setContextForm] = useState({
+    targetSegmentHint: '',
+    maxAcceptableDiscountPct: '',
+    seasonalFocus: '',
+    surplusCategories: '',
+    autoApplyDemandBrief: true,
+    note: '',
+  });
+  const [contextBusy, setContextBusy] = useState(false);
   const [products, setProducts] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [form, setForm] = useState({ targetProductId: '', objective: '', audienceHint: '' });
@@ -16,14 +26,27 @@ export default function FarmerMarketingPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [statusRes, insightsRes, prodRes, campRes] = await Promise.all([
+      const [statusRes, insightsRes, contextRes, prodRes, campRes] = await Promise.all([
         apiClient.get('/farmer/marketing/status'),
         apiClient.get('/farmer/marketing/demand-insights'),
+        apiClient.get('/farmer/marketing/context'),
         apiClient.get('/farmer/products', { params: { page: 0, size: 50 } }),
         apiClient.get('/farmer/marketing/campaigns'),
       ]);
       setMekoStatus(statusRes.data);
       setDemandInsights(insightsRes.data);
+      const ctx = contextRes.data;
+      setFarmContext(ctx);
+      if (ctx) {
+        setContextForm({
+          targetSegmentHint: ctx.targetSegmentHint || '',
+          maxAcceptableDiscountPct: ctx.maxAcceptableDiscountPct ?? '',
+          seasonalFocus: ctx.seasonalFocus || '',
+          surplusCategories: (ctx.surplusCategories || []).join(', '),
+          autoApplyDemandBrief: ctx.autoApplyDemandBrief !== false,
+          note: ctx.sanitizedNote || '',
+        });
+      }
       const prodList = prodRes.data?.content || [];
       setProducts(prodList);
       setCampaigns(campRes.data || []);
@@ -31,6 +54,49 @@ export default function FarmerMarketingPage() {
       setErrorMsg(extractApiError(err, 'Could not load Agentic Marketing Studio.').message);
     }
   }, []);
+
+  const handleSaveFarmContext = async (e) => {
+    e.preventDefault();
+    setStatusMsg('');
+    setErrorMsg('');
+    setContextBusy(true);
+    try {
+      const { data } = await apiClient.put('/farmer/marketing/context', {
+        targetSegmentHint: contextForm.targetSegmentHint.trim() || null,
+        maxAcceptableDiscountPct:
+          contextForm.maxAcceptableDiscountPct === '' ? null : Number(contextForm.maxAcceptableDiscountPct),
+        seasonalFocus: contextForm.seasonalFocus.trim() || null,
+        surplusCategories: (contextForm.surplusCategories || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        autoApplyDemandBrief: Boolean(contextForm.autoApplyDemandBrief),
+        note: contextForm.note.trim() || null,
+      });
+      setFarmContext(data);
+      setStatusMsg(`Updated farm marketing context (scope ${data.opaqueAgentKey}, v${data.version}).`);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not update farm context preferences.').message);
+    } finally {
+      setContextBusy(false);
+    }
+  };
+
+  const handleResetFarmContext = async () => {
+    setStatusMsg('');
+    setErrorMsg('');
+    setContextBusy(true);
+    try {
+      const { data } = await apiClient.delete('/farmer/marketing/context');
+      setFarmContext(data);
+      setStatusMsg(`Expired prior farm memories and rotated isolated scope key to ${data.opaqueAgentKey}.`);
+      loadAll();
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not reset farm context.').message);
+    } finally {
+      setContextBusy(false);
+    }
+  };
 
   useEffect(() => {
     loadAll();
@@ -110,6 +176,82 @@ export default function FarmerMarketingPage() {
       )}
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
       {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      {farmContext && (
+        <section className="card form-stack">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <h2 style={{ margin: 0 }}>Structured Farm Context &amp; Inventory Readiness</h2>
+              <p style={{ margin: '0.2rem 0 0', color: 'var(--color-text-muted)', fontSize: '0.88rem' }}>
+                Region: {farmContext.coarseRegion} &middot; Approved Listings: {farmContext.activeApprovedProductCount} &middot; Low Stock: {farmContext.lowStockProductCount} &middot; Expiring (7d): {farmContext.expiringSoonProductCount}
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              <span className="badge badge-green">Isolated Scope: {farmContext.opaqueAgentKey}</span>
+              <span className="badge badge-orange">v{farmContext.version} &middot; Exp {formatDateTime(farmContext.expiresAt)}</span>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveFarmContext} className="form-stack">
+            <div className="grid-3">
+              <FormField
+                label="Default Target Segment"
+                name="targetSegmentHint"
+                value={contextForm.targetSegmentHint}
+                onChange={(e) => setContextForm((p) => ({ ...p, targetSegmentHint: e.target.value }))}
+                placeholder="e.g. Weekend organic households"
+              />
+              <FormField
+                label="Max Discount Cap (%)"
+                name="maxAcceptableDiscountPct"
+                type="number"
+                value={contextForm.maxAcceptableDiscountPct}
+                onChange={(e) => setContextForm((p) => ({ ...p, maxAcceptableDiscountPct: e.target.value }))}
+                placeholder="e.g. 10"
+              />
+              <FormField
+                label="Seasonal Harvest Focus"
+                name="seasonalFocus"
+                value={contextForm.seasonalFocus}
+                onChange={(e) => setContextForm((p) => ({ ...p, seasonalFocus: e.target.value }))}
+                placeholder="e.g. Early summer orchard harvest"
+              />
+            </div>
+            <div className="grid-2">
+              <FormField
+                label="Surplus Categories (CSV)"
+                name="surplusCategories"
+                value={contextForm.surplusCategories}
+                onChange={(e) => setContextForm((p) => ({ ...p, surplusCategories: e.target.value }))}
+                placeholder="Fruits, Leafy Greens"
+              />
+              <FormField
+                label="Sanitized Agronomy / Margin Note"
+                name="note"
+                value={contextForm.note}
+                onChange={(e) => setContextForm((p) => ({ ...p, note: e.target.value }))}
+                placeholder="e.g. Prioritize weekend harvest bundles"
+              />
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                type="checkbox"
+                checked={contextForm.autoApplyDemandBrief}
+                onChange={(e) => setContextForm((p) => ({ ...p, autoApplyDemandBrief: e.target.checked }))}
+              />
+              Automatically incorporate approved shared Marketplace Demand Briefs into Campaign Generation
+            </label>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-outline" disabled={contextBusy}>
+                {contextBusy ? 'Saving...' : 'Save Farm Context'}
+              </button>
+              <button type="button" className="btn btn-outline" onClick={handleResetFarmContext} disabled={contextBusy}>
+                Expire &amp; Rotate Farm Memory
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {demandInsights && (
         <section className="card form-stack">

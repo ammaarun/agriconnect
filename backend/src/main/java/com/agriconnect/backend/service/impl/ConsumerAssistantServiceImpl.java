@@ -2,11 +2,14 @@ package com.agriconnect.backend.service.impl;
 
 import com.agriconnect.backend.dto.AssistantQueryRequest;
 import com.agriconnect.backend.dto.AssistantResponse;
+import com.agriconnect.backend.dto.ConsumerContextResponse;
 import com.agriconnect.backend.dto.PublicProductSummaryResponse;
 import com.agriconnect.backend.entity.MekoContextLink;
 import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.entity.ProductImage;
 import com.agriconnect.backend.entity.User;
+import com.agriconnect.backend.enums.ContextBudgetBand;
+import com.agriconnect.backend.enums.ContextFarmingPreference;
 import com.agriconnect.backend.enums.FarmingType;
 import com.agriconnect.backend.enums.MekoContextScope;
 import com.agriconnect.backend.enums.OrderStatus;
@@ -23,8 +26,10 @@ import com.agriconnect.backend.service.ConsumerAssistantService;
 import com.agriconnect.backend.service.DemandAggregationService;
 import com.agriconnect.backend.service.MekoGateway;
 import com.agriconnect.backend.service.PiiSanitizerService;
+import com.agriconnect.backend.service.UserContextService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -32,6 +37,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -48,6 +54,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerAssistantServiceImpl.class);
     private static final String ASSISTANT_AGENT_ID = "agriconnect-consumer-assistant";
+    private static final BigDecimal VALUE_MAX_PRICE = new BigDecimal("120.00");
     private static final Set<String> STOP_WORDS = Set.of(
             "find", "show", "need", "want", "looking", "fresh", "please", "some", "best", "good",
             "recommend", "suggest", "products", "produce", "from", "with", "that", "this", "what");
@@ -63,6 +70,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
     private final GeminiAdvisoryClient geminiClient;
     private final PiiSanitizerService piiSanitizerService;
     private final DemandAggregationService demandAggregationService;
+    private final UserContextService userContextService;
     private final String configuredConsumerDatapackId;
 
     public ConsumerAssistantServiceImpl(
@@ -77,6 +85,37 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
             GeminiAdvisoryClient geminiClient,
             PiiSanitizerService piiSanitizerService,
             DemandAggregationService demandAggregationService,
+            String configuredConsumerDatapackId) {
+        this(
+                userRepository,
+                contextLinkRepository,
+                productRepository,
+                productImageRepository,
+                orderItemRepository,
+                wishlistItemRepository,
+                publicProductMapper,
+                mekoGateway,
+                geminiClient,
+                piiSanitizerService,
+                demandAggregationService,
+                null,
+                configuredConsumerDatapackId);
+    }
+
+    @Autowired
+    public ConsumerAssistantServiceImpl(
+            UserRepository userRepository,
+            MekoContextLinkRepository contextLinkRepository,
+            ProductRepository productRepository,
+            ProductImageRepository productImageRepository,
+            OrderItemRepository orderItemRepository,
+            WishlistItemRepository wishlistItemRepository,
+            PublicProductMapper publicProductMapper,
+            MekoGateway mekoGateway,
+            GeminiAdvisoryClient geminiClient,
+            PiiSanitizerService piiSanitizerService,
+            DemandAggregationService demandAggregationService,
+            UserContextService userContextService,
             @Value("${app.meko.consumer-datapack-id:}") String configuredConsumerDatapackId) {
         this.userRepository = userRepository;
         this.contextLinkRepository = contextLinkRepository;
@@ -89,6 +128,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         this.geminiClient = geminiClient;
         this.piiSanitizerService = piiSanitizerService;
         this.demandAggregationService = demandAggregationService;
+        this.userContextService = userContextService;
         this.configuredConsumerDatapackId = configuredConsumerDatapackId != null
                 ? configuredConsumerDatapackId.trim() : "";
     }
@@ -106,13 +146,13 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         String sanitizedPrompt = piiSanitizerService.sanitize(request.prompt());
         demandAggregationService.recordSanitizedSearchTopic(sanitizedPrompt);
 
-        // Keep private user order/wishlist preferences strictly inside PostgreSQL (never leaked across users in Meko)
-        List<String> postgresPreferences = loadPostgresPreferences(consumerUserId);
-
         String savedMemory = null;
         if (request.preferenceNote() != null && !request.preferenceNote().isBlank()) {
             String sanitizedNote = piiSanitizerService.sanitize(request.preferenceNote());
             String note = "Consumer preference: " + sanitizedNote;
+            if (userContextService != null) {
+                userContextService.recordConsumerChatPreferenceNote(consumerUserId, request.preferenceNote());
+            }
             if (!isSharedConsumerDatapack && !datapackId.isBlank()) {
                 try {
                     mekoGateway.addMemory(
@@ -124,10 +164,16 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 } catch (Exception ex) {
                     log.warn("Meko addMemory fallback (kept local): {}", ex.getMessage());
                 }
-            } else if (isSharedConsumerDatapack) {
-                savedMemory = "Kept private to your account (not written to shared Meko datapack)";
+            } else {
+                savedMemory = "Saved privately to your PostgreSQL account context (not written to shared Meko datapack)";
             }
         }
+
+        // Private consumer preferences + order/wishlist affinities stay strictly inside PostgreSQL
+        ConsumerContextResponse structuredContext = userContextService != null
+                ? userContextService.getConsumerContext(consumerUserId)
+                : null;
+        List<String> postgresPreferences = buildPostgresPreferences(consumerUserId, structuredContext);
 
         List<String> kbTexts = List.of();
         List<String> recalledTextsRaw = new ArrayList<>();
@@ -142,20 +188,22 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                         forceSource,
                         5);
 
-                kbTexts = contextResult.knowledgeBaseHits().stream()
-                        .map(MekoGateway.MekoContextHit::text)
-                        .limit(5)
-                        .toList();
+                if (contextResult != null) {
+                    kbTexts = contextResult.knowledgeBaseHits().stream()
+                            .map(MekoGateway.MekoContextHit::text)
+                            .limit(5)
+                            .toList();
 
-                if (!isSharedConsumerDatapack) {
-                    contextResult.memoryHits().stream().map(MekoGateway.MekoContextHit::text).forEach(recalledTextsRaw::add);
-                    contextResult.conversationHits().stream().map(MekoGateway.MekoContextHit::text).forEach(recalledTextsRaw::add);
+                    if (!isSharedConsumerDatapack) {
+                        contextResult.memoryHits().stream().map(MekoGateway.MekoContextHit::text).forEach(recalledTextsRaw::add);
+                        contextResult.conversationHits().stream().map(MekoGateway.MekoContextHit::text).forEach(recalledTextsRaw::add);
 
-                    if (recalledTextsRaw.isEmpty()) {
-                        mekoGateway.searchMemories(datapackId, ASSISTANT_AGENT_ID, sanitizedPrompt).stream()
-                                .map(MekoGateway.MekoMemoryHit::text)
-                                .limit(5)
-                                .forEach(recalledTextsRaw::add);
+                        if (recalledTextsRaw.isEmpty()) {
+                            mekoGateway.searchMemories(datapackId, ASSISTANT_AGENT_ID, sanitizedPrompt).stream()
+                                    .map(MekoGateway.MekoMemoryHit::text)
+                                    .limit(5)
+                                    .forEach(recalledTextsRaw::add);
+                        }
                     }
                 }
             } catch (Exception ex) {
@@ -169,7 +217,8 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         combinedContext.addAll(finalKbTexts);
         combinedContext.addAll(postgresPreferences);
 
-        List<PublicProductSummaryResponse> recommendations = findRecommendedProducts(sanitizedPrompt, combinedContext);
+        List<PublicProductSummaryResponse> recommendations = findRecommendedProducts(
+                sanitizedPrompt, combinedContext, structuredContext);
 
         String contextText = combinedContext.isEmpty()
                 ? "None yet"
@@ -185,7 +234,8 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                         + "User query: %s\nApproved context & PostgreSQL affinities: %s\nMatching catalog items: %s",
                 sanitizedPrompt, contextText, catalogSummary));
 
-        String reply = geminiReply.orElseGet(() -> buildDeterministicReply(recalledTexts, finalKbTexts, postgresPreferences, recommendations));
+        String reply = geminiReply.orElseGet(() -> buildDeterministicReply(
+                recalledTexts, finalKbTexts, postgresPreferences, recommendations));
 
         if (!isSharedConsumerDatapack && !datapackId.isBlank()) {
             try {
@@ -212,7 +262,32 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 true);
     }
 
-    private List<String> loadPostgresPreferences(UUID consumerUserId) {
+    private List<String> buildPostgresPreferences(UUID consumerUserId, ConsumerContextResponse structured) {
+        if (structured != null) {
+            Set<String> prefs = new LinkedHashSet<>(structured.postgresAffinities());
+            if (structured.hasSavedContext()) {
+                if (!ContextFarmingPreference.ANY.name().equals(structured.farmingPreference())) {
+                    prefs.add("Saved preference: " + structured.farmingPreference() + " farming");
+                }
+                if (!ContextBudgetBand.STANDARD.name().equals(structured.budgetBand())) {
+                    prefs.add("Saved budget band: " + structured.budgetBand());
+                }
+                if (!structured.preferredCategories().isEmpty()) {
+                    prefs.add("Saved categories: " + String.join(", ", structured.preferredCategories()));
+                }
+                if (!structured.preferredUnits().isEmpty()) {
+                    prefs.add("Saved units: " + String.join(", ", structured.preferredUnits()));
+                }
+                if (!structured.qualityTags().isEmpty()) {
+                    prefs.add("Saved quality tags: " + String.join(", ", structured.qualityTags()));
+                }
+                if (structured.sanitizedNote() != null && !structured.sanitizedNote().isBlank()) {
+                    prefs.add("Saved preference note: " + structured.sanitizedNote());
+                }
+            }
+            return List.copyOf(prefs);
+        }
+
         Set<String> prefs = new LinkedHashSet<>();
         wishlistItemRepository.findPreferredCategoryNamesByUserId(consumerUserId)
                 .forEach(cat -> prefs.add("Wishlist affinity (PostgreSQL): " + cat));
@@ -270,9 +345,19 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         return datapackId.length() >= 8 ? prefix + "-" + datapackId.substring(0, 8) : prefix + "-configured";
     }
 
-    private List<PublicProductSummaryResponse> findRecommendedProducts(String prompt, List<String> contextTexts) {
+    private List<PublicProductSummaryResponse> findRecommendedProducts(String prompt,
+                                                                       List<String> contextTexts,
+                                                                       ConsumerContextResponse structuredContext) {
         String combined = (prompt + " " + String.join(" ", contextTexts)).toLowerCase(Locale.ROOT);
-        FarmingType farmingType = combined.contains("organic") ? FarmingType.ORGANIC : null;
+        FarmingType farmingType = resolvePreferredFarmingType(combined, structuredContext);
+
+        BigDecimal maxPrice = (structuredContext != null
+                && ContextBudgetBand.VALUE.name().equals(structuredContext.budgetBand()))
+                ? VALUE_MAX_PRICE : null;
+        Sort sort = (structuredContext != null
+                && ContextBudgetBand.VALUE.name().equals(structuredContext.budgetBand()))
+                ? Sort.by(Sort.Direction.ASC, "price")
+                : Sort.by(Sort.Direction.DESC, "createdAt");
 
         String keyword = Arrays.stream(prompt.toLowerCase(Locale.ROOT).split("[^a-z0-9]+"))
                 .filter(token -> token.length() >= 3 && !STOP_WORDS.contains(token) && !token.equals("organic"))
@@ -280,13 +365,18 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 .orElse(null);
 
         Page<Product> result = productRepository.findAll(
-                ProductSpecifications.publicCatalog(keyword, null, null, null, null, farmingType, true),
-                PageRequest.of(0, 4, Sort.by(Sort.Direction.DESC, "createdAt")));
+                ProductSpecifications.publicCatalog(keyword, null, null, null, maxPrice, farmingType, true),
+                PageRequest.of(0, 4, sort));
 
+        if (result.isEmpty() && maxPrice != null) {
+            result = productRepository.findAll(
+                    ProductSpecifications.publicCatalog(keyword, null, null, null, null, farmingType, true),
+                    PageRequest.of(0, 4, sort));
+        }
         if (result.isEmpty()) {
             result = productRepository.findAll(
                     ProductSpecifications.publicCatalog(null, null, null, null, null, farmingType, true),
-                    PageRequest.of(0, 4, Sort.by(Sort.Direction.DESC, "createdAt")));
+                    PageRequest.of(0, 4, sort));
         }
 
         List<UUID> ids = result.getContent().stream().map(Product::getId).toList();
@@ -298,6 +388,18 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         return result.getContent().stream()
                 .map(p -> publicProductMapper.toSummary(p, images.get(p.getId())))
                 .toList();
+    }
+
+    private FarmingType resolvePreferredFarmingType(String combinedLower, ConsumerContextResponse structured) {
+        if (structured != null && structured.hasSavedContext()) {
+            if (ContextFarmingPreference.ORGANIC.name().equals(structured.farmingPreference())) {
+                return FarmingType.ORGANIC;
+            }
+            if (ContextFarmingPreference.CONVENTIONAL.name().equals(structured.farmingPreference())) {
+                return FarmingType.CONVENTIONAL;
+            }
+        }
+        return combinedLower.contains("organic") ? FarmingType.ORGANIC : null;
     }
 
     private String buildDeterministicReply(List<String> recalledTexts,

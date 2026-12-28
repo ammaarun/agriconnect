@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -16,10 +17,12 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -45,6 +48,8 @@ public class MekoRestMcpClient implements MekoGateway {
     private static final String DEFAULT_AGENT_ID = "agriconnect-agent";
     private static final int KB_HEAD_BYTES = 3072;
     private static final int MAX_KB_FILE_BYTES = 5 * 1024 * 1024;
+    private static final long DEFAULT_CONNECT_TIMEOUT_MS = 5_000L;
+    private static final long DEFAULT_READ_TIMEOUT_MS = 15_000L;
     private static final Pattern UUID_PATTERN = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern CONVERSATION_ID_PATTERN = Pattern.compile(
@@ -71,7 +76,22 @@ public class MekoRestMcpClient implements MekoGateway {
     public MekoRestMcpClient(ObjectMapper objectMapper, String mcpUrl, String apiKey) {
         this(
                 objectMapper,
-                RestClient.builder().baseUrl(mcpUrl).build(),
+                buildTimeoutRestClient(mcpUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS),
+                mcpUrl,
+                apiKey,
+                "",
+                "");
+    }
+
+    public MekoRestMcpClient(
+            ObjectMapper objectMapper,
+            String mcpUrl,
+            String apiKey,
+            long connectTimeoutMs,
+            long readTimeoutMs) {
+        this(
+                objectMapper,
+                buildTimeoutRestClient(mcpUrl, connectTimeoutMs, readTimeoutMs),
                 mcpUrl,
                 apiKey,
                 "",
@@ -84,14 +104,30 @@ public class MekoRestMcpClient implements MekoGateway {
             @Value("${app.meko.mcp-url:https://mcp.mekodata.ai/mcp}") String mcpUrl,
             @Value("${app.meko.api-key:}") String apiKey,
             @Value("${app.meko.consumer-datapack-id:}") String defaultConsumerDatapackId,
-            @Value("${app.meko.farmer-datapack-id:}") String defaultFarmerDatapackId) {
+            @Value("${app.meko.farmer-datapack-id:}") String defaultFarmerDatapackId,
+            @Value("${app.meko.connect-timeout-ms:5000}") long connectTimeoutMs,
+            @Value("${app.meko.read-timeout-ms:15000}") long readTimeoutMs) {
         this(
                 objectMapper,
-                RestClient.builder().baseUrl(mcpUrl).build(),
+                buildTimeoutRestClient(mcpUrl, connectTimeoutMs, readTimeoutMs),
                 mcpUrl,
                 apiKey,
                 defaultConsumerDatapackId,
                 defaultFarmerDatapackId);
+    }
+
+    private static RestClient buildTimeoutRestClient(String mcpUrl, long connectTimeoutMs, long readTimeoutMs) {
+        long safeConnectMs = Math.max(100L, connectTimeoutMs);
+        long safeReadMs = Math.max(100L, readTimeoutMs);
+        HttpClient mcpHttpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(safeConnectMs))
+                .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(mcpHttpClient);
+        requestFactory.setReadTimeout(Duration.ofMillis(safeReadMs));
+        return RestClient.builder()
+                .baseUrl(mcpUrl)
+                .requestFactory(requestFactory)
+                .build();
     }
 
     public MekoRestMcpClient(
@@ -1354,8 +1390,23 @@ public class MekoRestMcpClient implements MekoGateway {
             }
             return spec.body(payload).retrieve().toEntity(String.class);
         } catch (RestClientException ex) {
-            throw new InvalidStateException("Failed to call Meko MCP server: " + ex.getMessage());
+            if (isTimeoutException(ex)) {
+                log.warn("Meko MCP request timed out on method={}", method);
+                throw new InvalidStateException("Meko MCP request timed out");
+            }
+            throw new InvalidStateException("Failed to call Meko MCP server: " + truncateForLog(ex.getMessage()));
         }
+    }
+
+    private boolean isTimeoutException(Throwable ex) {
+        Throwable cursor = ex;
+        while (cursor != null) {
+            if (cursor instanceof HttpTimeoutException || cursor instanceof SocketTimeoutException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private JsonNode unwrapToolResultJson(JsonNode result) {

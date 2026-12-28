@@ -2,6 +2,7 @@ package com.agriconnect.backend.service;
 
 import com.agriconnect.backend.exception.InvalidStateException;
 import com.agriconnect.backend.service.impl.MekoRestMcpClient;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -9,6 +10,9 @@ import org.springframework.web.client.RestClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -365,5 +369,41 @@ class MekoRestMcpClientTest {
         assertThat(delKbRecovered.deleted()).isTrue();
         assertThat(delKbRecovered.conversationId()).isEqualTo("e1112222333344445555666677778888");
         assertThat(deleteKbCalls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void enforcesConfiguredReadTimeoutWithoutExposingCredentials() throws Exception {
+        HttpServer slowServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slowServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            byte[] out = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        slowServer.start();
+        try {
+            String secretToken = "mko_tkn_super_secret_do_not_leak";
+            String baseUrl = "http://127.0.0.1:" + slowServer.getAddress().getPort() + "/mcp";
+            MekoRestMcpClient client = new MekoRestMcpClient(objectMapper, baseUrl, secretToken, 500L, 150L);
+
+            assertThatThrownBy(() -> client.addMemoryTracked("dp-1", "farm-1", "conv-1", "test note", null))
+                    .isInstanceOf(InvalidStateException.class)
+                    .hasMessage("Meko MCP request timed out")
+                    .hasMessageNotContaining(secretToken);
+
+            MekoGateway.MekoConnectionStatus status = client.checkConnection();
+            assertThat(status.configured()).isTrue();
+            assertThat(status.connected()).isFalse();
+            assertThat(status.message()).contains("timed out").doesNotContain(secretToken);
+        } finally {
+            slowServer.stop(0);
+        }
     }
 }

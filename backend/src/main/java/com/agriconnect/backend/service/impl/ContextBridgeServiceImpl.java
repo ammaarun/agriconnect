@@ -357,7 +357,6 @@ public class ContextBridgeServiceImpl implements ContextBridgeService {
     }
 
     @Override
-    @Transactional
     public ArtifactReconcileReportResponse expireStaleBridgeArtifacts() {
         return artifactLifecycleService.reconcileAndExpireStaleArtifacts(true);
     }

@@ -18,22 +18,29 @@ import com.agriconnect.backend.service.MekoGateway;
 import com.agriconnect.backend.service.PiiSanitizerService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Service
 public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleService {
 
     private static final Logger log = LoggerFactory.getLogger(MekoArtifactLifecycleServiceImpl.class);
+    private static final long MAX_BACKOFF_SECONDS = 3600L;
     private static final List<MekoArtifactStatus> DELETION_QUEUE_STATUSES =
             List.of(MekoArtifactStatus.SUPERSEDED, MekoArtifactStatus.DELETE_PENDING, MekoArtifactStatus.DELETE_FAILED);
 
@@ -45,6 +52,31 @@ public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleSe
     private final MekoGateway mekoGateway;
     private final PiiSanitizerService piiSanitizerService;
     private final int maxDeleteRetries;
+    private final TransactionOperations writeTx;
+    private final ReentrantLock reconcileLock = new ReentrantLock();
+
+    @Autowired
+    public MekoArtifactLifecycleServiceImpl(
+            MekoContextArtifactRepository artifactRepository,
+            UserContextPreferenceRepository userContextPreferenceRepository,
+            SearchTopicDailyCountRepository searchTopicDailyCountRepository,
+            UserRepository userRepository,
+            MarketingCampaignRepository campaignRepository,
+            MekoGateway mekoGateway,
+            PiiSanitizerService piiSanitizerService,
+            PlatformTransactionManager transactionManager,
+            @Value("${app.meko.lifecycle.max-delete-retries:5}") int maxDeleteRetries) {
+        this(
+                artifactRepository,
+                userContextPreferenceRepository,
+                searchTopicDailyCountRepository,
+                userRepository,
+                campaignRepository,
+                mekoGateway,
+                piiSanitizerService,
+                maxDeleteRetries,
+                buildWriteTemplate(transactionManager));
+    }
 
     public MekoArtifactLifecycleServiceImpl(
             MekoContextArtifactRepository artifactRepository,
@@ -54,7 +86,29 @@ public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleSe
             MarketingCampaignRepository campaignRepository,
             MekoGateway mekoGateway,
             PiiSanitizerService piiSanitizerService,
-            @Value("${app.meko.lifecycle.max-delete-retries:5}") int maxDeleteRetries) {
+            int maxDeleteRetries) {
+        this(
+                artifactRepository,
+                userContextPreferenceRepository,
+                searchTopicDailyCountRepository,
+                userRepository,
+                campaignRepository,
+                mekoGateway,
+                piiSanitizerService,
+                maxDeleteRetries,
+                TransactionOperations.withoutTransaction());
+    }
+
+    public MekoArtifactLifecycleServiceImpl(
+            MekoContextArtifactRepository artifactRepository,
+            UserContextPreferenceRepository userContextPreferenceRepository,
+            SearchTopicDailyCountRepository searchTopicDailyCountRepository,
+            UserRepository userRepository,
+            MarketingCampaignRepository campaignRepository,
+            MekoGateway mekoGateway,
+            PiiSanitizerService piiSanitizerService,
+            int maxDeleteRetries,
+            TransactionOperations writeTx) {
         this.artifactRepository = artifactRepository;
         this.userContextPreferenceRepository = userContextPreferenceRepository;
         this.searchTopicDailyCountRepository = searchTopicDailyCountRepository;
@@ -63,6 +117,7 @@ public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleSe
         this.mekoGateway = mekoGateway;
         this.piiSanitizerService = piiSanitizerService;
         this.maxDeleteRetries = Math.max(1, maxDeleteRetries);
+        this.writeTx = writeTx != null ? writeTx : TransactionOperations.withoutTransaction();
     }
 
     @Override
@@ -192,117 +247,186 @@ public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleSe
     }
 
     @Override
-    @Transactional
     public ArtifactReconcileReportResponse reconcileAndExpireStaleArtifacts(boolean forceImmediate) {
-        Instant now = Instant.now();
-
-        List<MekoContextArtifact> expiredActives = artifactRepository
-                .findByStatusInAndExpiresAtBeforeOrderByExpiresAtAsc(List.of(MekoArtifactStatus.ACTIVE), now);
-        int markedExpiredCount = 0;
-        for (MekoContextArtifact active : expiredActives) {
-            active.setStatus(MekoArtifactStatus.DELETE_PENDING);
-            artifactRepository.saveAndFlush(active);
-            markedExpiredCount++;
+        if (!forceImmediate) {
+            if (!reconcileLock.tryLock()) {
+                log.debug("Skipping scheduled Meko reconciliation sweep because another sweep is in progress");
+                return new ArtifactReconcileReportResponse(0, 0, 0, 0, 0);
+            }
+        } else {
+            reconcileLock.lock();
         }
 
-        List<MekoContextArtifact> candidates = artifactRepository
-                .findByStatusInAndRetryCountLessThanOrderByLastAttemptAtAsc(DELETION_QUEUE_STATUSES, maxDeleteRetries);
+        try {
+            Instant now = Instant.now();
 
-        int confirmedDeletedCount = 0;
-        int failedDeleteCount = 0;
+            // 1. Short DB transaction: mark expired ACTIVE artifacts as DELETE_PENDING and snapshot due candidates.
+            ReconcileBatch batch = writeTx.execute(status -> {
+                List<MekoContextArtifact> expiredActives = artifactRepository
+                        .findByStatusInAndExpiresAtBeforeOrderByExpiresAtAsc(List.of(MekoArtifactStatus.ACTIVE), now);
+                int markedExpiredCount = 0;
+                for (MekoContextArtifact active : expiredActives) {
+                    active.setStatus(MekoArtifactStatus.DELETE_PENDING);
+                    artifactRepository.saveAndFlush(active);
+                    markedExpiredCount++;
+                }
 
-        for (MekoContextArtifact artifact : candidates) {
-            if (!forceImmediate && !isRetryDue(artifact, now)) {
-                continue;
+                List<MekoContextArtifact> candidates = artifactRepository
+                        .findByStatusInAndRetryCountLessThanOrderByLastAttemptAtAsc(DELETION_QUEUE_STATUSES, maxDeleteRetries);
+                List<ReconcileCandidate> dueCandidates = new ArrayList<>();
+                for (MekoContextArtifact artifact : candidates) {
+                    if (artifact.getRetryCount() >= maxDeleteRetries) {
+                        continue;
+                    }
+                    if (!forceImmediate && !isRetryDue(artifact, now)) {
+                        continue;
+                    }
+                    dueCandidates.add(ReconcileCandidate.from(artifact));
+                }
+                return new ReconcileBatch(markedExpiredCount, List.copyOf(dueCandidates));
+            });
+
+            int markedExpiredCount = batch != null ? batch.markedExpiredCount() : 0;
+            List<ReconcileCandidate> dueCandidates = batch != null ? batch.candidates() : List.of();
+
+            int confirmedDeletedCount = 0;
+            int failedDeleteCount = 0;
+
+            // 2. Execute external Meko HTTP operations completely outside DB transactions, then persist per artifact.
+            for (ReconcileCandidate candidate : dueCandidates) {
+                RemoteDeletionOutcome outcome = executeRemoteDeletion(candidate);
+                Boolean persistedAsDeleted = writeTx.execute(status -> persistDeletionOutcome(candidate, outcome, now));
+                if (Boolean.TRUE.equals(persistedAsDeleted)) {
+                    confirmedDeletedCount++;
+                } else if (Boolean.FALSE.equals(persistedAsDeleted)) {
+                    failedDeleteCount++;
+                }
             }
-            boolean deleted = processSingleArtifactDeletion(artifact, now);
-            if (deleted) {
-                confirmedDeletedCount++;
-            } else {
-                failedDeleteCount++;
-            }
+
+            // 3. Short DB transaction for expired preference & stale search topic cleanup.
+            int[] cleanupCounts = writeTx.execute(status -> {
+                int purgedPrefs = userContextPreferenceRepository.deleteByExpiresAtBefore(now);
+                int purgedTopics = searchTopicDailyCountRepository.deleteByBucketDateBefore(
+                        LocalDate.now(ZoneOffset.UTC).minusDays(30));
+                return new int[]{purgedPrefs, purgedTopics};
+            });
+
+            int purgedPrefs = cleanupCounts != null ? cleanupCounts[0] : 0;
+            int purgedTopics = cleanupCounts != null ? cleanupCounts[1] : 0;
+
+            return new ArtifactReconcileReportResponse(
+                    markedExpiredCount,
+                    confirmedDeletedCount,
+                    failedDeleteCount,
+                    purgedPrefs,
+                    purgedTopics);
+        } finally {
+            reconcileLock.unlock();
         }
+    }
 
-        int purgedPrefs = userContextPreferenceRepository.deleteByExpiresAtBefore(now);
-        int purgedTopics = searchTopicDailyCountRepository.deleteByBucketDateBefore(
-                LocalDate.now(ZoneOffset.UTC).minusDays(30));
-
-        return new ArtifactReconcileReportResponse(
-                markedExpiredCount,
-                confirmedDeletedCount,
-                failedDeleteCount,
-                purgedPrefs,
-                purgedTopics);
+    public static long computeBackoffSeconds(int retryCount) {
+        int exponent = Math.max(0, Math.min(6, retryCount));
+        return Math.min(MAX_BACKOFF_SECONDS, 60L * (1L << exponent));
     }
 
     private boolean isRetryDue(MekoContextArtifact artifact, Instant now) {
         if (artifact.getStatus() != MekoArtifactStatus.DELETE_FAILED || artifact.getLastAttemptAt() == null) {
             return true;
         }
-        long backoffSeconds = Math.min(3600L, 60L * (1L << Math.min(6, artifact.getRetryCount())));
+        long backoffSeconds = computeBackoffSeconds(artifact.getRetryCount());
         return artifact.getLastAttemptAt().plus(backoffSeconds, ChronoUnit.SECONDS).isBefore(now);
     }
 
-    private boolean processSingleArtifactDeletion(MekoContextArtifact artifact, Instant now) {
-        artifact.setLastAttemptAt(now);
-
+    private RemoteDeletionOutcome executeRemoteDeletion(ReconcileCandidate candidate) {
         if (!mekoGateway.isConfigured()) {
-            if (artifact.getExternalId() == null || artifact.getExternalId().isBlank()) {
-                artifact.setStatus(MekoArtifactStatus.EXPIRED);
-                artifact.setLastError(null);
-                artifactRepository.saveAndFlush(artifact);
-                return true;
+            if (candidate.externalId() == null || candidate.externalId().isBlank()) {
+                return new RemoteDeletionOutcome(true, null, null, null);
             }
-            return recordFailure(artifact, "Meko gateway is not configured for remote artifact deletion");
+            return new RemoteDeletionOutcome(false, candidate.externalId(), candidate.conversationId(),
+                    "Meko gateway is not configured for remote artifact deletion");
         }
 
         try {
-            String externalId = resolveExternalIdIfMissing(artifact);
+            String externalId = resolveExternalIdIfMissing(candidate);
             if (externalId == null || externalId.isBlank()) {
-                return recordFailure(artifact, "Unresolved Meko external_id for " + artifact.getArtifactKey());
+                return new RemoteDeletionOutcome(false, null, candidate.conversationId(),
+                        "Unresolved Meko external_id for " + candidate.artifactKey());
             }
-            artifact.setExternalId(externalId);
 
-            MekoGateway.MekoDeleteResult deleteResult = artifact.getArtifactType() == MekoArtifactType.KB_DOCUMENT
+            MekoGateway.MekoDeleteResult deleteResult = candidate.artifactType() == MekoArtifactType.KB_DOCUMENT
                     ? mekoGateway.deleteKnowledgeBaseDocument(
-                            artifact.getDatapackId(), artifact.getAgentId(), artifact.getConversationId(), externalId)
+                            candidate.datapackId(), candidate.agentId(), candidate.conversationId(), externalId)
                     : mekoGateway.deleteMemory(
-                            artifact.getDatapackId(), artifact.getAgentId(), artifact.getConversationId(), externalId);
+                            candidate.datapackId(), candidate.agentId(), candidate.conversationId(), externalId);
 
-            if (deleteResult != null && deleteResult.conversationId() != null && !deleteResult.conversationId().isBlank()) {
-                artifact.setConversationId(deleteResult.conversationId().trim());
-            }
+            String updatedConvId = (deleteResult != null && deleteResult.conversationId() != null
+                    && !deleteResult.conversationId().isBlank())
+                    ? deleteResult.conversationId().trim()
+                    : candidate.conversationId();
 
             if (deleteResult != null && (deleteResult.deleted() || deleteResult.alreadyAbsent())) {
-                artifact.setStatus(MekoArtifactStatus.EXPIRED);
-                artifact.setLastError(null);
-                artifactRepository.saveAndFlush(artifact);
-                return true;
+                return new RemoteDeletionOutcome(true, externalId, updatedConvId, null);
             }
             String errMsg = deleteResult != null ? deleteResult.message() : "Null deletion response from Meko gateway";
-            return recordFailure(artifact, errMsg);
+            return new RemoteDeletionOutcome(false, externalId, updatedConvId, errMsg);
         } catch (Exception ex) {
-            log.warn("Artifact deletion failed for {} ({}): {}", artifact.getId(), artifact.getArtifactKey(), ex.getMessage());
-            return recordFailure(artifact, ex.getMessage());
+            log.warn("Artifact deletion failed for {} ({}): {}", candidate.id(), candidate.artifactKey(), ex.getMessage());
+            return new RemoteDeletionOutcome(false, candidate.externalId(), candidate.conversationId(), ex.getMessage());
         }
     }
 
-    private String resolveExternalIdIfMissing(MekoContextArtifact artifact) {
-        if (artifact.getExternalId() != null && !artifact.getExternalId().isBlank()) {
-            return artifact.getExternalId();
+    private Boolean persistDeletionOutcome(ReconcileCandidate candidate,
+                                           RemoteDeletionOutcome outcome,
+                                           Instant attemptTime) {
+        MekoContextArtifact target = candidate.id() != null
+                ? artifactRepository.findById(candidate.id()).orElse(null)
+                : candidate.legacyRef();
+        if (target == null) {
+            return null;
         }
-        if (artifact.getArtifactType() == MekoArtifactType.KB_DOCUMENT) {
+        // Recheck latest DB state before persisting so concurrent updates never revert EXPIRED or exceed max retries
+        if (target.getStatus() == MekoArtifactStatus.EXPIRED
+                || target.getStatus() == MekoArtifactStatus.ACTIVE
+                || (target.getStatus() == MekoArtifactStatus.DELETE_FAILED && target.getRetryCount() >= maxDeleteRetries)) {
+            return null;
+        }
+
+        target.setLastAttemptAt(attemptTime);
+        if (outcome.resolvedExternalId() != null && !outcome.resolvedExternalId().isBlank()) {
+            target.setExternalId(outcome.resolvedExternalId());
+        }
+        if (outcome.updatedConversationId() != null && !outcome.updatedConversationId().isBlank()) {
+            target.setConversationId(outcome.updatedConversationId());
+        }
+
+        if (outcome.deleted()) {
+            target.setStatus(MekoArtifactStatus.EXPIRED);
+            target.setLastError(null);
+            artifactRepository.saveAndFlush(target);
+            return Boolean.TRUE;
+        }
+
+        recordFailure(target, outcome.errorMessage());
+        return Boolean.FALSE;
+    }
+
+    private String resolveExternalIdIfMissing(ReconcileCandidate candidate) {
+        if (candidate.externalId() != null && !candidate.externalId().isBlank()) {
+            return candidate.externalId();
+        }
+        if (candidate.artifactType() == MekoArtifactType.KB_DOCUMENT) {
             List<MekoGateway.MekoContextHit> hits = mekoGateway.searchKnowledgeBase(
-                    artifact.getDatapackId(), artifact.getAgentId(), artifact.getArtifactKey(), 5);
+                    candidate.datapackId(), candidate.agentId(), candidate.artifactKey(), 5);
             if (hits != null && hits.size() == 1 && hits.getFirst().id() != null && !hits.getFirst().id().isBlank()) {
                 return hits.getFirst().id();
             }
         } else {
             List<MekoGateway.MekoMemoryHit> memories = mekoGateway.listMemories(
-                    artifact.getDatapackId(), artifact.getAgentId(), artifact.getConversationId(), 1, 50);
+                    candidate.datapackId(), candidate.agentId(), candidate.conversationId(), 1, 50);
             if (memories != null) {
                 for (MekoGateway.MekoMemoryHit hit : memories) {
-                    if (hit.text() != null && hit.text().contains(artifact.getArtifactKey())
+                    if (hit.text() != null && hit.text().contains(candidate.artifactKey())
                             && hit.id() != null && !hit.id().isBlank()) {
                         return hit.id();
                     }
@@ -310,6 +434,47 @@ public class MekoArtifactLifecycleServiceImpl implements MekoArtifactLifecycleSe
             }
         }
         return null;
+    }
+
+    private static TransactionOperations buildWriteTemplate(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return TransactionOperations.withoutTransaction();
+        }
+        return new TransactionTemplate(transactionManager);
+    }
+
+    private record ReconcileBatch(int markedExpiredCount, List<ReconcileCandidate> candidates) {
+    }
+
+    private record ReconcileCandidate(
+            UUID id,
+            MekoArtifactType artifactType,
+            String artifactKey,
+            String datapackId,
+            String agentId,
+            String conversationId,
+            String externalId,
+            MekoContextArtifact legacyRef
+    ) {
+        private static ReconcileCandidate from(MekoContextArtifact artifact) {
+            return new ReconcileCandidate(
+                    artifact.getId(),
+                    artifact.getArtifactType(),
+                    artifact.getArtifactKey(),
+                    artifact.getDatapackId(),
+                    artifact.getAgentId(),
+                    artifact.getConversationId(),
+                    artifact.getExternalId(),
+                    artifact);
+        }
+    }
+
+    private record RemoteDeletionOutcome(
+            boolean deleted,
+            String resolvedExternalId,
+            String updatedConversationId,
+            String errorMessage
+    ) {
     }
 
     private boolean recordFailure(MekoContextArtifact artifact, String rawError) {

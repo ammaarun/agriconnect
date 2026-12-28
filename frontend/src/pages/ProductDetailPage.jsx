@@ -1,18 +1,24 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, formatDateTime, resolveImageUrl } from '../api/client';
+import { canFetchConsumerRecommendations, getRelatedProducts } from '../api/productDiscovery';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
+import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
+import { isRequestCanceled } from '../utils/productSearch';
 
 export default function ProductDetailPage() {
   const { id } = useParams();
   const { user, isAuthenticated } = useAuth();
   const { addToCart, addToWishlist } = useCart();
-  const isConsumer = isAuthenticated && user?.role === 'CONSUMER';
+  const isConsumer = canFetchConsumerRecommendations(user, isAuthenticated);
 
   const [product, setProduct] = useState(null);
   const [reviewsData, setReviewsData] = useState(null);
+  const [relatedItems, setRelatedItems] = useState([]);
+  const [relatedLoading, setRelatedLoading] = useState(true);
+  const [relatedError, setRelatedError] = useState('');
   const [activeImage, setActiveImage] = useState('');
   const [quantity, setQuantity] = useState('1');
   const [loading, setLoading] = useState(true);
@@ -20,10 +26,13 @@ export default function ProductDetailPage() {
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
+    const controller = new AbortController();
     setLoading(true);
+    setProduct(null);
+    setErrorMsg('');
     Promise.all([
-      apiClient.get(`/products/${id}`),
-      apiClient.get(`/products/${id}/reviews`, { params: { page: 0, size: 10 } }),
+      apiClient.get(`/products/${id}`, { signal: controller.signal }),
+      apiClient.get(`/products/${id}/reviews`, { params: { page: 0, size: 10 }, signal: controller.signal }),
     ])
       .then(([prodRes, revRes]) => {
         const prod = prodRes.data;
@@ -32,8 +41,39 @@ export default function ProductDetailPage() {
         const primary = prod.images?.find((img) => img.primary) || prod.images?.[0];
         setActiveImage(primary ? resolveImageUrl(primary.imageUrl) : '');
       })
-      .catch((err) => setErrorMsg(extractApiError(err, 'Product not found.').message))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setErrorMsg(extractApiError(err, 'Product not found.').message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [id]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setRelatedItems([]);
+    setRelatedLoading(true);
+    setRelatedError('');
+
+    getRelatedProducts(id, 4, { signal: controller.signal })
+      .then((items) => setRelatedItems(items))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setRelatedError(extractApiError(err, 'Could not load related produce.').message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setRelatedLoading(false);
+        }
+      });
+
+    return () => controller.abort();
   }, [id]);
 
   const handleAddToCart = async (e) => {
@@ -53,6 +93,28 @@ export default function ProductDetailPage() {
     setErrorMsg('');
     try {
       await addToWishlist(product.id);
+      setStatusMsg('Saved product to your wishlist.');
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not save product to wishlist.').message);
+    }
+  };
+
+  const handleQuickAddToCart = async (targetProductId) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await addToCart(targetProductId, 1);
+      setStatusMsg('Added 1 item to your cart.');
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not add product to cart.').message);
+    }
+  };
+
+  const handleQuickSaveWishlist = async (targetProductId) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await addToWishlist(targetProductId);
       setStatusMsg('Saved product to your wishlist.');
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not save product to wishlist.').message);
@@ -221,6 +283,21 @@ export default function ProductDetailPage() {
           </div>
         )}
       </section>
+
+      <ProductDiscoveryShelf
+        headingId="related-products-heading"
+        title="Related & Alternative Produce"
+        subtitle="Similar harvests and alternative farms you might also consider."
+        items={relatedItems}
+        loading={relatedLoading}
+        loadingText="Loading related produce..."
+        errorMsg={relatedError}
+        hideWhenEmpty={true}
+        hideOnError={true}
+        isConsumer={isConsumer}
+        onAddToCart={handleQuickAddToCart}
+        onAddToWishlist={handleQuickSaveWishlist}
+      />
     </div>
   );
 }

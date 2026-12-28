@@ -1,10 +1,14 @@
 package com.agriconnect.backend.controller;
 
 import com.agriconnect.backend.dto.PageResponse;
+import com.agriconnect.backend.dto.ProductRecommendationResponse;
 import com.agriconnect.backend.dto.ProductReviewsSummaryResponse;
+import com.agriconnect.backend.dto.ProductSearchSuggestionsResponse;
 import com.agriconnect.backend.dto.PublicProductDetailResponse;
 import com.agriconnect.backend.dto.PublicProductSummaryResponse;
+import com.agriconnect.backend.dto.TrendingDiscoveryResponse;
 import com.agriconnect.backend.enums.FarmingType;
+import com.agriconnect.backend.service.ProductIntelligenceService;
 import com.agriconnect.backend.service.PublicProductService;
 import com.agriconnect.backend.service.ReviewService;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -14,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.UUID;
 
 // Public product catalogue: anyone can browse approved and active products (see SecurityConfig).
@@ -22,10 +27,14 @@ import java.util.UUID;
 public class ProductController {
 
     private final PublicProductService publicProductService;
+    private final ProductIntelligenceService productIntelligenceService;
     private final ReviewService reviewService;
 
-    public ProductController(PublicProductService publicProductService, ReviewService reviewService) {
+    public ProductController(PublicProductService publicProductService,
+                             ProductIntelligenceService productIntelligenceService,
+                             ReviewService reviewService) {
         this.publicProductService = publicProductService;
+        this.productIntelligenceService = productIntelligenceService;
         this.reviewService = reviewService;
     }
 
@@ -47,9 +56,29 @@ public class ProductController {
                 farmingType, inStockOnly, page, size, sortBy, sortDir);
     }
 
+    @GetMapping("/suggestions")
+    public ProductSearchSuggestionsResponse suggestProducts(
+            @RequestParam(required = false) String q,
+            @RequestParam(defaultValue = "6") int limit) {
+        return productIntelligenceService.getSearchSuggestions(q, limit);
+    }
+
+    @GetMapping("/trending")
+    public TrendingDiscoveryResponse trendingProducts(
+            @RequestParam(defaultValue = "8") int limit) {
+        return productIntelligenceService.getTrendingProducts(limit);
+    }
+
     @GetMapping("/{id}")
     public PublicProductDetailResponse getProductDetails(@PathVariable UUID id) {
         return publicProductService.getProductDetails(id);
+    }
+
+    @GetMapping("/{id}/related")
+    public List<ProductRecommendationResponse> getRelatedProducts(
+            @PathVariable UUID id,
+            @RequestParam(defaultValue = "4") int limit) {
+        return productIntelligenceService.getRelatedProducts(id, limit);
     }
 
     @GetMapping("/{id}/reviews")

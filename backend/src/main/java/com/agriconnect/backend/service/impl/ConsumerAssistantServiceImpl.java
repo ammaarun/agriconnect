@@ -26,6 +26,7 @@ import com.agriconnect.backend.service.ConsumerAssistantService;
 import com.agriconnect.backend.service.DemandAggregationService;
 import com.agriconnect.backend.service.MekoGateway;
 import com.agriconnect.backend.service.PiiSanitizerService;
+import com.agriconnect.backend.service.ProductIntelligenceService;
 import com.agriconnect.backend.service.UserContextService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,6 +72,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
     private final PiiSanitizerService piiSanitizerService;
     private final DemandAggregationService demandAggregationService;
     private final UserContextService userContextService;
+    private final ProductIntelligenceService productIntelligenceService;
     private final String configuredConsumerDatapackId;
 
     public ConsumerAssistantServiceImpl(
@@ -99,6 +101,38 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 piiSanitizerService,
                 demandAggregationService,
                 null,
+                null,
+                configuredConsumerDatapackId);
+    }
+
+    public ConsumerAssistantServiceImpl(
+            UserRepository userRepository,
+            MekoContextLinkRepository contextLinkRepository,
+            ProductRepository productRepository,
+            ProductImageRepository productImageRepository,
+            OrderItemRepository orderItemRepository,
+            WishlistItemRepository wishlistItemRepository,
+            PublicProductMapper publicProductMapper,
+            MekoGateway mekoGateway,
+            GeminiAdvisoryClient geminiClient,
+            PiiSanitizerService piiSanitizerService,
+            DemandAggregationService demandAggregationService,
+            UserContextService userContextService,
+            String configuredConsumerDatapackId) {
+        this(
+                userRepository,
+                contextLinkRepository,
+                productRepository,
+                productImageRepository,
+                orderItemRepository,
+                wishlistItemRepository,
+                publicProductMapper,
+                mekoGateway,
+                geminiClient,
+                piiSanitizerService,
+                demandAggregationService,
+                userContextService,
+                null,
                 configuredConsumerDatapackId);
     }
 
@@ -116,6 +150,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
             PiiSanitizerService piiSanitizerService,
             DemandAggregationService demandAggregationService,
             UserContextService userContextService,
+            ProductIntelligenceService productIntelligenceService,
             @Value("${app.meko.consumer-datapack-id:}") String configuredConsumerDatapackId) {
         this.userRepository = userRepository;
         this.contextLinkRepository = contextLinkRepository;
@@ -129,8 +164,8 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         this.piiSanitizerService = piiSanitizerService;
         this.demandAggregationService = demandAggregationService;
         this.userContextService = userContextService;
-        this.configuredConsumerDatapackId = configuredConsumerDatapackId != null
-                ? configuredConsumerDatapackId.trim() : "";
+        this.productIntelligenceService = productIntelligenceService;
+        this.configuredConsumerDatapackId = configuredConsumerDatapackId == null ? "" : configuredConsumerDatapackId.trim();
     }
 
     @Override
@@ -218,7 +253,7 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         combinedContext.addAll(postgresPreferences);
 
         List<PublicProductSummaryResponse> recommendations = findRecommendedProducts(
-                sanitizedPrompt, combinedContext, structuredContext);
+                consumerUserId, sanitizedPrompt, combinedContext, structuredContext);
 
         String contextText = combinedContext.isEmpty()
                 ? "None yet"
@@ -345,9 +380,14 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         return datapackId.length() >= 8 ? prefix + "-" + datapackId.substring(0, 8) : prefix + "-configured";
     }
 
-    private List<PublicProductSummaryResponse> findRecommendedProducts(String prompt,
+    private List<PublicProductSummaryResponse> findRecommendedProducts(UUID consumerUserId,
+                                                                       String prompt,
                                                                        List<String> contextTexts,
                                                                        ConsumerContextResponse structuredContext) {
+        if (productIntelligenceService != null) {
+            return productIntelligenceService.recommendForAssistant(
+                    consumerUserId, prompt, contextTexts, structuredContext, 4);
+        }
         String combined = (prompt + " " + String.join(" ", contextTexts)).toLowerCase(Locale.ROOT);
         FarmingType farmingType = resolvePreferredFarmingType(combined, structuredContext);
 

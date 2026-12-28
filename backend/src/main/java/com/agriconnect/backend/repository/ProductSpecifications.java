@@ -4,6 +4,7 @@ import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.enums.AccountStatus;
 import com.agriconnect.backend.enums.ApprovalStatus;
 import com.agriconnect.backend.enums.FarmingType;
+import com.agriconnect.backend.util.ProductSearchSupport;
 import jakarta.persistence.criteria.Predicate;
 import org.springframework.data.jpa.domain.Specification;
 
@@ -17,7 +18,7 @@ import java.util.UUID;
 public final class ProductSpecifications {
 
     public static final Set<String> ALLOWED_SORT_FIELDS =
-            Set.of("createdAt", "updatedAt", "name", "price", "availableQuantity");
+            Set.of("createdAt", "updatedAt", "name", "price", "availableQuantity", "relevance", "popularity");
 
     private ProductSpecifications() {
     }
@@ -56,11 +57,25 @@ public final class ProductSpecifications {
             predicates.add(cb.equal(root.get("farmer").get("user").get("status"), AccountStatus.ACTIVE));
 
             if (search != null && !search.isBlank()) {
-                String pattern = "%" + escapeLike(search.trim().toLowerCase(Locale.ROOT)) + "%";
-                Predicate nameMatch = cb.like(cb.lower(root.get("name")), pattern, '\\');
-                Predicate descMatch = cb.like(cb.lower(cb.coalesce(root.get("description"), "")), pattern, '\\');
-                Predicate categoryMatch = cb.like(cb.lower(cb.coalesce(root.get("category").get("name"), "")), pattern, '\\');
-                predicates.add(cb.or(nameMatch, descMatch, categoryMatch));
+                List<String> tokens = ProductSearchSupport.tokenize(search);
+                for (String token : tokens) {
+                    String pattern = "%" + ProductSearchSupport.escapeLike(token) + "%";
+                    List<Predicate> tokenBranches = new ArrayList<>();
+                    tokenBranches.add(cb.like(cb.lower(root.get("name")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("description"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("category").get("name"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("category").get("slug"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("location"), "")), pattern, '\\'));
+
+                    if (ProductSearchSupport.matchesFarmingTypeToken(token, FarmingType.ORGANIC)) {
+                        tokenBranches.add(cb.equal(root.get("farmingType"), FarmingType.ORGANIC));
+                        tokenBranches.add(cb.isTrue(root.get("organicVerified")));
+                    }
+                    if (ProductSearchSupport.matchesFarmingTypeToken(token, FarmingType.CONVENTIONAL)) {
+                        tokenBranches.add(cb.equal(root.get("farmingType"), FarmingType.CONVENTIONAL));
+                    }
+                    predicates.add(cb.or(tokenBranches.toArray(Predicate[]::new)));
+                }
             }
             if (categoryId != null) {
                 predicates.add(cb.equal(root.get("category").get("id"), categoryId));
@@ -84,12 +99,5 @@ public final class ProductSpecifications {
 
             return cb.and(predicates.toArray(Predicate[]::new));
         };
-    }
-
-    private static String escapeLike(String input) {
-        return input
-                .replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_");
     }
 }

@@ -1,29 +1,47 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, resolveImageUrl } from '../api/client';
+import {
+  canFetchConsumerRecommendations,
+  getConsumerRecommendations,
+  getProductSuggestions,
+  getTrendingProducts,
+} from '../api/productDiscovery';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
 import ProductCard from '../components/ProductCard';
+import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
 import {
-  getAutocompleteSuggestions,
+  buildSuggestionItems,
+  CATALOG_SORT_OPTIONS,
   hasActiveCatalogFilters,
   isRequestCanceled,
+  MAX_AUTOCOMPLETE_SUGGESTIONS,
   MAX_SEARCH_LENGTH,
   normalizeSearchQuery,
   SEARCH_DEBOUNCE_MS,
+  shouldFetchSuggestions,
+  shouldReopenSuggestions,
+  shouldShowSuggestionsSpinner,
 } from '../utils/productSearch';
+
+const EMPTY_SUGGESTIONS = { query: '', fuzzyMatched: false, products: [], categories: [] };
 
 export default function HomePage() {
   const { user, isAuthenticated } = useAuth();
   const { addToCart, addToWishlist } = useCart();
   const navigate = useNavigate();
-  const isConsumer = isAuthenticated && user?.role === 'CONSUMER';
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isConsumer = canFetchConsumerRecommendations(user, isAuthenticated);
 
   const searchInputId = useId();
   const listboxId = useId();
   const searchBoxRef = useRef(null);
   const searchInputRef = useRef(null);
+  const lastFetchedSuggestionQueryRef = useRef('');
+
+  const initialCategorySlug = searchParams.get('category') || '';
 
   const [categories, setCategories] = useState([]);
   const [productsPage, setProductsPage] = useState({ content: [], page: 0, totalPages: 0, totalElements: 0 });
@@ -33,10 +51,22 @@ export default function HomePage() {
 
   const [searchInput, setSearchInput] = useState('');
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [suggestionsData, setSuggestionsData] = useState(EMPTY_SUGGESTIONS);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsError, setSuggestionsError] = useState('');
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
+
+  const [trendingData, setTrendingData] = useState({ popularitySignalsActive: false, products: [] });
+  const [trendingLoading, setTrendingLoading] = useState(true);
+  const [trendingError, setTrendingError] = useState('');
+
+  const [recommendedItems, setRecommendedItems] = useState([]);
+  const [recommendedLoading, setRecommendedLoading] = useState(false);
+  const [recommendedError, setRecommendedError] = useState('');
+
   const [filters, setFilters] = useState({
     search: '',
-    categorySlug: '',
+    categorySlug: initialCategorySlug,
     minPrice: '',
     maxPrice: '',
     farmingType: '',
@@ -48,8 +78,15 @@ export default function HomePage() {
 
   const normalizedInput = normalizeSearchQuery(searchInput);
   const searchPending = normalizedInput !== filters.search;
-  const suggestions = normalizedInput ? getAutocompleteSuggestions(productsPage.content) : [];
+  const suggestionItems = normalizedInput ? buildSuggestionItems(suggestionsData, MAX_AUTOCOMPLETE_SUGGESTIONS) : [];
   const showAutocomplete = suggestionsOpen && normalizedInput.length > 0;
+  const suggestionsFetching = shouldShowSuggestionsSpinner(
+    showAutocomplete,
+    suggestionsError,
+    suggestionsLoading,
+    suggestionsData.query,
+    normalizedInput
+  );
 
   useEffect(() => {
     apiClient
@@ -57,6 +94,51 @@ export default function HomePage() {
       .then((res) => setCategories(res.data || []))
       .catch(() => setCategories([]));
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setTrendingLoading(true);
+    setTrendingError('');
+    getTrendingProducts(8, { signal: controller.signal })
+      .then((data) => setTrendingData(data))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setTrendingError(extractApiError(err, 'Trending produce unavailable.').message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setTrendingLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!isConsumer) {
+      setRecommendedItems([]);
+      setRecommendedLoading(false);
+      setRecommendedError('');
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    setRecommendedLoading(true);
+    setRecommendedError('');
+    getConsumerRecommendations(8, { signal: controller.signal })
+      .then((items) => setRecommendedItems(items))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setRecommendedError(extractApiError(err, 'Could not load personalized picks.').message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setRecommendedLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [isConsumer]);
 
   useEffect(() => {
     if (normalizedInput === filters.search) {
@@ -67,6 +149,48 @@ export default function HomePage() {
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [normalizedInput, filters.search]);
+
+  useEffect(() => {
+    if (!showAutocomplete) {
+      setSuggestionsLoading(false);
+      setSuggestionsError('');
+      return undefined;
+    }
+    if (!shouldFetchSuggestions(showAutocomplete, normalizedInput, lastFetchedSuggestionQueryRef.current)) {
+      setSuggestionsLoading(false);
+      setSuggestionsError('');
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    setSuggestionsLoading(true);
+    setSuggestionsError('');
+
+    const timer = setTimeout(() => {
+      getProductSuggestions(normalizedInput, MAX_AUTOCOMPLETE_SUGGESTIONS, { signal: controller.signal })
+        .then((data) => {
+          lastFetchedSuggestionQueryRef.current = normalizedInput;
+          setSuggestionsData(data);
+        })
+        .catch((err) => {
+          if (!isRequestCanceled(err)) {
+            lastFetchedSuggestionQueryRef.current = '';
+            setSuggestionsData(EMPTY_SUGGESTIONS);
+            setSuggestionsError(extractApiError(err, 'Could not load suggestions.').message);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSuggestionsLoading(false);
+          }
+        });
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [normalizedInput, showAutocomplete]);
 
   useEffect(() => {
     if (!showAutocomplete) {
@@ -119,25 +243,45 @@ export default function HomePage() {
     return () => controller.abort();
   }, [fetchProducts]);
 
+  const applyCategoryFilter = (slug) => {
+    setFilters((prev) => ({ ...prev, categorySlug: slug, page: 0 }));
+    if (slug) {
+      setSearchParams({ category: slug }, { replace: true });
+    } else if (searchParams.has('category')) {
+      setSearchParams({}, { replace: true });
+    }
+  };
+
   const handleSearchChange = (e) => {
     const nextValue = e.target.value;
     setSearchInput(nextValue);
     setActiveSuggestionIdx(-1);
-    setSuggestionsOpen(normalizeSearchQuery(nextValue).length > 0);
+    const hasText = normalizeSearchQuery(nextValue).length > 0;
+    setSuggestionsOpen(hasText);
+    if (!hasText) {
+      setSuggestionsData(EMPTY_SUGGESTIONS);
+      setSuggestionsError('');
+    }
   };
 
   const handleClearSearch = () => {
+    lastFetchedSuggestionQueryRef.current = '';
     setSearchInput('');
     setActiveSuggestionIdx(-1);
     setSuggestionsOpen(false);
+    setSuggestionsData(EMPTY_SUGGESTIONS);
+    setSuggestionsError('');
     setFilters((prev) => ({ ...prev, search: '', page: 0 }));
     searchInputRef.current?.focus();
   };
 
   const handleResetAllFilters = () => {
+    lastFetchedSuggestionQueryRef.current = '';
     setSearchInput('');
     setActiveSuggestionIdx(-1);
     setSuggestionsOpen(false);
+    setSuggestionsData(EMPTY_SUGGESTIONS);
+    setSuggestionsError('');
     setFilters((prev) => ({
       ...prev,
       search: '',
@@ -148,12 +292,22 @@ export default function HomePage() {
       inStockOnly: false,
       page: 0,
     }));
+    if (searchParams.has('category')) {
+      setSearchParams({}, { replace: true });
+    }
   };
 
-  const handleSelectSuggestion = (product) => {
+  const handleSelectSuggestion = (item) => {
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
-    navigate(`/products/${product.id}`);
+    if (item.kind === 'category') {
+      setSearchInput('');
+      setSuggestionsData(EMPTY_SUGGESTIONS);
+      setFilters((prev) => ({ ...prev, search: '', categorySlug: item.data.slug, page: 0 }));
+      setSearchParams({ category: item.data.slug }, { replace: true });
+      return;
+    }
+    navigate(`/products/${item.data.id}`);
   };
 
   const handleSearchKeyDown = (e) => {
@@ -168,22 +322,22 @@ export default function HomePage() {
       }
       return;
     }
-    if (!showAutocomplete || suggestions.length === 0) {
+    if (!showAutocomplete || suggestionItems.length === 0) {
       return;
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveSuggestionIdx((prev) => (prev + 1 >= suggestions.length ? 0 : prev + 1));
+      setActiveSuggestionIdx((prev) => (prev + 1 >= suggestionItems.length ? 0 : prev + 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveSuggestionIdx((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+      setActiveSuggestionIdx((prev) => (prev <= 0 ? suggestionItems.length - 1 : prev - 1));
     }
   };
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
-    if (showAutocomplete && activeSuggestionIdx >= 0 && suggestions[activeSuggestionIdx]) {
-      handleSelectSuggestion(suggestions[activeSuggestionIdx]);
+    if (showAutocomplete && activeSuggestionIdx >= 0 && suggestionItems[activeSuggestionIdx]) {
+      handleSelectSuggestion(suggestionItems[activeSuggestionIdx]);
       return;
     }
     setSuggestionsOpen(false);
@@ -266,7 +420,10 @@ export default function HomePage() {
                   value={searchInput}
                   onChange={handleSearchChange}
                   onFocus={() => {
-                    if (normalizedInput.length > 0) setSuggestionsOpen(true);
+                    if (shouldReopenSuggestions(searchInput, suggestionsOpen)) setSuggestionsOpen(true);
+                  }}
+                  onClick={() => {
+                    if (shouldReopenSuggestions(searchInput, suggestionsOpen)) setSuggestionsOpen(true);
                   }}
                   onKeyDown={handleSearchKeyDown}
                 />
@@ -286,52 +443,86 @@ export default function HomePage() {
                 <ul
                   id={listboxId}
                   role="listbox"
-                  aria-label="Product suggestions"
+                  aria-label="Product and category suggestions"
                   className="search-autocomplete"
                 >
-                  {loading || searchPending ? (
+                  {suggestionsFetching ? (
                     <li className="search-suggestion-status" role="presentation">
                       Searching products...
                     </li>
-                  ) : errorMsg ? (
+                  ) : suggestionsError ? (
                     <li className="search-suggestion-status search-suggestion-error" role="presentation">
-                      {errorMsg}
+                      {suggestionsError}
                     </li>
-                  ) : suggestions.length === 0 ? (
+                  ) : suggestionItems.length === 0 ? (
                     <li className="search-suggestion-empty" role="presentation">
                       No products found for &ldquo;{normalizedInput}&rdquo;.
                     </li>
                   ) : (
-                    suggestions.map((item, idx) => {
-                      const imgSrc = resolveImageUrl(item.primaryImageUrl);
-                      const active = idx === activeSuggestionIdx;
-                      return (
-                        <li
-                          key={item.id}
-                          id={`${listboxId}-opt-${idx}`}
-                          role="option"
-                          aria-selected={active}
-                          className={`search-suggestion-item ${active ? 'active' : ''}`}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => handleSelectSuggestion(item)}
-                        >
-                          {imgSrc ? (
-                            <img src={imgSrc} alt="" className="search-suggestion-thumb" />
-                          ) : (
-                            <span className="search-suggestion-thumb search-suggestion-placeholder" aria-hidden="true">
-                              {(item.name || 'P').charAt(0).toUpperCase()}
-                            </span>
-                          )}
-                          <span className="search-suggestion-meta">
-                            <span className="search-suggestion-name">{item.name}</span>
-                            <span className="search-suggestion-sub">
-                              {item.categoryName} &middot; {formatCurrency(item.price)} / {item.unit}
-                            </span>
-                          </span>
-                          <StatusBadge status={item.stockStatus} />
+                    <>
+                      {suggestionsData.fuzzyMatched && (
+                        <li className="search-autocomplete-note" role="presentation">
+                          Showing close matches for &ldquo;{suggestionsData.query || normalizedInput}&rdquo;
                         </li>
-                      );
-                    })
+                      )}
+                      {suggestionItems.map((entry, idx) => {
+                        const active = idx === activeSuggestionIdx;
+                        if (entry.kind === 'category') {
+                          return (
+                            <li
+                              key={entry.key}
+                              id={`${listboxId}-opt-${idx}`}
+                              role="option"
+                              aria-selected={active}
+                              className={`search-suggestion-item ${active ? 'active' : ''}`}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleSelectSuggestion(entry)}
+                            >
+                              <span className="search-suggestion-thumb search-suggestion-placeholder" aria-hidden="true">
+                                C
+                              </span>
+                              <span className="search-suggestion-meta">
+                                <span className="search-suggestion-name">{entry.data.name}</span>
+                                <span className="search-suggestion-sub">Filter catalogue by category</span>
+                              </span>
+                              <span className="search-suggestion-tag">Category</span>
+                            </li>
+                          );
+                        }
+
+                        const item = entry.data;
+                        const imgSrc = resolveImageUrl(item.primaryImageUrl);
+                        return (
+                          <li
+                            key={entry.key}
+                            id={`${listboxId}-opt-${idx}`}
+                            role="option"
+                            aria-selected={active}
+                            className={`search-suggestion-item ${active ? 'active' : ''}`}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleSelectSuggestion(entry)}
+                          >
+                            {imgSrc ? (
+                              <img src={imgSrc} alt="" className="search-suggestion-thumb" />
+                            ) : (
+                              <span className="search-suggestion-thumb search-suggestion-placeholder" aria-hidden="true">
+                                {(item.name || 'P').charAt(0).toUpperCase()}
+                              </span>
+                            )}
+                            <span className="search-suggestion-meta">
+                              <span className="search-suggestion-name">{item.name}</span>
+                              <span className="search-suggestion-sub">
+                                {item.categoryName} &middot; {formatCurrency(item.price)} / {item.unit}
+                              </span>
+                            </span>
+                            {item.matchType === 'FUZZY' && (
+                              <span className="search-suggestion-tag">Close match</span>
+                            )}
+                            <StatusBadge status={item.stockStatus} />
+                          </li>
+                        );
+                      })}
+                    </>
                   )}
                 </ul>
               )}
@@ -359,10 +550,11 @@ export default function HomePage() {
                 setFilters((prev) => ({ ...prev, sortBy, sortDir, page: 0 }));
               }}
             >
-              <option value="createdAt:desc">Newest Arrivals</option>
-              <option value="price:asc">Price: Low to High</option>
-              <option value="price:desc">Price: High to Low</option>
-              <option value="name:asc">Name: A to Z</option>
+              {CATALOG_SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
 
             <button type="submit" className="btn btn-primary">
@@ -408,7 +600,7 @@ export default function HomePage() {
           <button
             type="button"
             className={`chip ${filters.categorySlug === '' ? 'active' : ''}`}
-            onClick={() => setFilters((prev) => ({ ...prev, categorySlug: '', page: 0 }))}
+            onClick={() => applyCategoryFilter('')}
           >
             All Categories
           </button>
@@ -417,7 +609,7 @@ export default function HomePage() {
               key={cat.id}
               type="button"
               className={`chip ${filters.categorySlug === cat.slug ? 'active' : ''}`}
-              onClick={() => setFilters((prev) => ({ ...prev, categorySlug: cat.slug, page: 0 }))}
+              onClick={() => applyCategoryFilter(cat.slug)}
             >
               {cat.name}
             </button>
@@ -496,6 +688,47 @@ export default function HomePage() {
           )}
         </>
       )}
+
+      {isConsumer && (
+        <ProductDiscoveryShelf
+          headingId="home-recommended-heading"
+          title="Recommended for You"
+          subtitle="Tailored from your farming preferences and saved marketplace picks."
+          headerAction={
+            <Link to="/consumer/assistant" className="btn btn-outline btn-sm">
+              Shopping Preferences
+            </Link>
+          }
+          items={recommendedItems}
+          loading={recommendedLoading}
+          loadingText="Loading personalized picks..."
+          errorMsg={recommendedError}
+          hideOnError={true}
+          emptyText="Explore and save farm produce or set your preferences in Shopping Assistant to see personalized picks."
+          isConsumer={isConsumer}
+          onAddToCart={handleAddToCart}
+          onAddToWishlist={handleAddToWishlist}
+        />
+      )}
+
+      <ProductDiscoveryShelf
+        headingId="home-trending-heading"
+        title="Popular in Marketplace"
+        subtitle={
+          trendingData.popularitySignalsActive
+            ? 'Top seasonal picks favored across AgriConnect shoppers.'
+            : 'Freshly verified seasonal produce from approved farms.'
+        }
+        items={trendingData.products}
+        loading={trendingLoading}
+        loadingText="Loading popular produce..."
+        errorMsg={trendingError}
+        hideWhenEmpty={true}
+        hideOnError={true}
+        isConsumer={isConsumer}
+        onAddToCart={handleAddToCart}
+        onAddToWishlist={handleAddToWishlist}
+      />
     </div>
   );
 }

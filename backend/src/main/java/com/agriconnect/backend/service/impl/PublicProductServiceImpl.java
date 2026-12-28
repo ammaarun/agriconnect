@@ -14,14 +14,21 @@ import com.agriconnect.backend.repository.ProductImageRepository;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.ProductSpecifications;
 import com.agriconnect.backend.service.PublicProductService;
+import com.agriconnect.backend.service.impl.ProductActivitySupport.PrivacySafePopularity;
+import com.agriconnect.backend.service.impl.ProductActivitySupport.ScoredProduct;
 import com.agriconnect.backend.util.PaginationUtil;
 import com.agriconnect.backend.util.ProductPolicy;
+import com.agriconnect.backend.util.ProductSearchSupport;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -29,21 +36,24 @@ import java.util.UUID;
 @Service
 public class PublicProductServiceImpl implements PublicProductService {
 
-    private static final int MAX_SEARCH_LENGTH = 120;
+    private static final int RANKED_CANDIDATE_CAP = 200;
 
     private final ProductRepository productRepository;
     private final ProductImageRepository productImageRepository;
     private final PublicProductMapper publicProductMapper;
     private final ProductImageMapper productImageMapper;
+    private final ProductActivitySupport activitySupport;
 
     public PublicProductServiceImpl(ProductRepository productRepository,
                                     ProductImageRepository productImageRepository,
                                     PublicProductMapper publicProductMapper,
-                                    ProductImageMapper productImageMapper) {
+                                    ProductImageMapper productImageMapper,
+                                    ProductActivitySupport activitySupport) {
         this.productRepository = productRepository;
         this.productImageRepository = productImageRepository;
         this.publicProductMapper = publicProductMapper;
         this.productImageMapper = productImageMapper;
+        this.activitySupport = activitySupport;
     }
 
     @Override
@@ -60,29 +70,156 @@ public class PublicProductServiceImpl implements PublicProductService {
             int size,
             String sortBy,
             String sortDir) {
-        String normalizedSearch = normalizeAndValidateSearch(search);
+        String normalizedSearch = ProductSearchSupport.normalizeAndValidateSearch(search);
         validatePriceRange(minPrice, maxPrice);
 
-        Pageable pageable = PaginationUtil.createPageable(
+        Pageable requestedPageable = PaginationUtil.createPageable(
                 page, size, sortBy, sortDir,
                 ProductSpecifications.ALLOWED_SORT_FIELDS, "createdAt");
+
+        String effectiveSortField = (sortBy == null || sortBy.isBlank()) ? "createdAt" : sortBy.trim();
+        boolean ascending = sortDir != null && sortDir.trim().equalsIgnoreCase("asc");
+        List<String> tokens = ProductSearchSupport.tokenize(normalizedSearch);
+
+        if ("relevance".equals(effectiveSortField) || "popularity".equals(effectiveSortField)) {
+            Page<Product> rankedPage = browseWithApplicationRanking(
+                    normalizedSearch, tokens, categoryId, categorySlug, minPrice, maxPrice,
+                    farmingType, inStockOnly, requestedPageable, effectiveSortField, ascending);
+            return mapPageResponse(rankedPage);
+        }
 
         Page<Product> result = productRepository.findAll(
                 ProductSpecifications.publicCatalog(
                         normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
-                pageable);
+                requestedPageable);
 
-        List<UUID> productIds = result.getContent().stream()
+        if (result.isEmpty() && normalizedSearch != null
+                && normalizedSearch.length() >= 3 && requestedPageable.getPageNumber() == 0) {
+            List<ScoredProduct> fuzzy = activitySupport.findBoundedFuzzyMatches(
+                    categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
+                    normalizedSearch, tokens);
+            if (!fuzzy.isEmpty()) {
+                Comparator<Product> comparator = buildStandardFieldComparator(effectiveSortField, ascending);
+                List<Product> sorted = fuzzy.stream()
+                        .map(ScoredProduct::product)
+                        .sorted(comparator)
+                        .toList();
+                return mapPageResponse(slicePage(sorted, requestedPageable));
+            }
+        }
+
+        return mapPageResponse(result);
+    }
+
+    private Page<Product> browseWithApplicationRanking(
+            String normalizedSearch,
+            List<String> tokens,
+            UUID categoryId,
+            String categorySlug,
+            BigDecimal minPrice,
+            BigDecimal maxPrice,
+            FarmingType farmingType,
+            Boolean inStockOnly,
+            Pageable requestedPageable,
+            String sortField,
+            boolean ascending) {
+        List<Product> directCandidates = productRepository.findAll(
+                ProductSpecifications.publicCatalog(
+                        normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
+                PageRequest.of(0, RANKED_CANDIDATE_CAP, Sort.by(Sort.Direction.DESC, "createdAt")))
+                .getContent();
+
+        if ("relevance".equals(sortField)) {
+            List<ScoredProduct> scored;
+            if (normalizedSearch != null && directCandidates.isEmpty() && normalizedSearch.length() >= 3) {
+                scored = activitySupport.findBoundedFuzzyMatches(
+                        categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
+                        normalizedSearch, tokens);
+            } else if (normalizedSearch != null) {
+                scored = directCandidates.stream()
+                        .map(p -> new ScoredProduct(p, ProductSearchSupport.scoreProduct(p, normalizedSearch, tokens, false)))
+                        .filter(item -> item.score().score() > 0)
+                        .toList();
+            } else {
+                scored = directCandidates.stream()
+                        .map(p -> new ScoredProduct(p, new ProductSearchSupport.SearchScore(
+                                (p.getAvailableQuantity() != null
+                                        && p.getAvailableQuantity().compareTo(BigDecimal.ZERO) > 0 ? 10 : 0)
+                                        + (p.isOrganicVerified() ? 3 : 0),
+                                false)))
+                        .toList();
+            }
+
+            Comparator<ScoredProduct> comp = Comparator.comparingInt(item -> item.score().score());
+            if (!ascending) {
+                comp = comp.reversed();
+            }
+            comp = comp.thenComparing(item -> item.product().getCreatedAt(), Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(item -> item.product().getId());
+
+            List<Product> sorted = scored.stream().sorted(comp).map(ScoredProduct::product).toList();
+            return slicePage(sorted, requestedPageable);
+        }
+
+        // Popularity sorting with strict k-anonymity suppression + deterministic catalog fallback
+        List<Product> baseCandidates = directCandidates;
+        if (normalizedSearch != null && baseCandidates.isEmpty() && normalizedSearch.length() >= 3) {
+            baseCandidates = activitySupport.findBoundedFuzzyMatches(
+                    categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
+                    normalizedSearch, tokens).stream()
+                    .map(ScoredProduct::product)
+                    .toList();
+        }
+        Map<UUID, PrivacySafePopularity> activityMap = activitySupport.loadPrivacySafePopularity();
+        Comparator<Product> popComp = Comparator
+                .comparing((Product p) -> activityMap.getOrDefault(p.getId(), PrivacySafePopularity.SUPPRESSED).popularityQualified())
+                .thenComparingLong(p -> activityMap.getOrDefault(p.getId(), PrivacySafePopularity.SUPPRESSED).safeScore())
+                .thenComparing(p -> activityMap.getOrDefault(p.getId(), PrivacySafePopularity.SUPPRESSED).topRatedQualified())
+                .thenComparingDouble(p -> activityMap.getOrDefault(p.getId(), PrivacySafePopularity.SUPPRESSED).safeAvgRating())
+                .thenComparing(p -> p.getAvailableQuantity() != null && p.getAvailableQuantity().compareTo(BigDecimal.ZERO) > 0)
+                .thenComparing(Product::isOrganicVerified)
+                .thenComparing(Product::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()));
+        if (!ascending) {
+            popComp = popComp.reversed();
+        }
+        popComp = popComp.thenComparing(Product::getId);
+
+        List<Product> sorted = baseCandidates.stream().sorted(popComp).toList();
+        return slicePage(sorted, requestedPageable);
+    }
+
+    private Page<Product> slicePage(List<Product> sorted, Pageable pageable) {
+        int start = (int) Math.min(pageable.getOffset(), sorted.size());
+        int end = Math.min(start + pageable.getPageSize(), sorted.size());
+        return new PageImpl<>(sorted.subList(start, end), pageable, sorted.size());
+    }
+
+    private PageResponse<PublicProductSummaryResponse> mapPageResponse(Page<Product> page) {
+        List<UUID> productIds = page.getContent().stream()
                 .map(Product::getId)
                 .toList();
 
         Map<UUID, String> primaryImages = ProductPolicy.loadPrimaryImageUrls(
                 productImageRepository, productIds);
 
-        Page<PublicProductSummaryResponse> mapped = result.map(
+        Page<PublicProductSummaryResponse> mapped = page.map(
                 product -> publicProductMapper.toSummary(product, primaryImages.get(product.getId())));
 
         return PageResponse.from(mapped);
+    }
+
+    private Comparator<Product> buildStandardFieldComparator(String sortField, boolean ascending) {
+        Comparator<Product> comp = switch (sortField) {
+            case "price" -> Comparator.comparing(Product::getPrice);
+            case "name" -> Comparator.comparing(Product::getName, String.CASE_INSENSITIVE_ORDER);
+            case "availableQuantity" -> Comparator.comparing(Product::getAvailableQuantity);
+            case "updatedAt" -> Comparator.comparing(Product::getUpdatedAt, Comparator.nullsFirst(Comparator.naturalOrder()));
+            default -> Comparator.comparing(Product::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()));
+        };
+        if (!ascending) {
+            comp = comp.reversed();
+        }
+        return comp.thenComparing(Product::getId);
     }
 
     @Override
@@ -101,20 +238,6 @@ public class PublicProductServiceImpl implements PublicProductService {
                 .toList();
 
         return publicProductMapper.toDetail(product, images);
-    }
-
-    private String normalizeAndValidateSearch(String search) {
-        if (search == null) {
-            return null;
-        }
-        String trimmed = search.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        if (trimmed.length() > MAX_SEARCH_LENGTH) {
-            throw new BadRequestException("Search query must not exceed " + MAX_SEARCH_LENGTH + " characters");
-        }
-        return trimmed;
     }
 
     private void validatePriceRange(BigDecimal minPrice, BigDecimal maxPrice) {

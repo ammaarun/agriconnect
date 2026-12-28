@@ -1,10 +1,22 @@
 import { Link } from 'react-router-dom';
 import { formatCurrency, resolveImageUrl } from '../api/client';
+import { normalizeRecommendationMetadata } from '../utils/productSearch';
 import StatusBadge from './StatusBadge';
 
-export default function ProductCard({ product, onAddToCart, onAddToWishlist, isConsumer }) {
+export default function ProductCard({
+  product,
+  onAddToCart,
+  onAddToWishlist,
+  isConsumer,
+  recommendationReason = null,
+  recommendationBadge = null,
+}) {
   const imageSrc = resolveImageUrl(product.primaryImageUrl);
   const purchasable = product.stockStatus !== 'OUT_OF_STOCK';
+  const { reason, badge } = normalizeRecommendationMetadata({
+    reason: recommendationReason,
+    badge: recommendationBadge,
+  });
 
   return (
     <article className="product-card">
@@ -32,11 +44,14 @@ export default function ProductCard({ product, onAddToCart, onAddToWishlist, isC
           {product.farmName} &middot; {product.farmerCity}, {product.farmerState}
         </p>
 
-        {product.organicVerified && (
-          <div>
-            <span className="badge badge-green">Organic Verified</span>
+        {(product.organicVerified || badge) && (
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.2rem' }}>
+            {product.organicVerified && <span className="badge badge-green">Organic Verified</span>}
+            {badge && <span className="badge badge-blue">{badge}</span>}
           </div>
         )}
+
+        {reason && <p className="product-reason">{reason}</p>}
 
         <div style={{ marginTop: 'auto', paddingTop: '0.5rem' }}>
           <div className="product-price">

@@ -11,6 +11,7 @@ import com.agriconnect.backend.enums.ImageStorageProvider;
 import com.agriconnect.backend.enums.MeasurementUnit;
 import com.agriconnect.backend.enums.Role;
 import com.agriconnect.backend.exception.BadRequestException;
+import com.agriconnect.backend.exception.ResourceNotFoundException;
 import com.agriconnect.backend.repository.CategoryRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
 import com.agriconnect.backend.repository.ProductImageRepository;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpMethod;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor;
@@ -74,7 +76,9 @@ class CloudinaryProductImageApiTests {
     private static final List<String> destroyBodies = Collections.synchronizedList(new ArrayList<>());
     private static final List<String> uploadedPublicIds = Collections.synchronizedList(new ArrayList<>());
     private static final AtomicInteger destroyStatus = new AtomicInteger(200);
+    private static final AtomicInteger uploadStatus = new AtomicInteger(200);
     private static final AtomicReference<CyclicBarrier> uploadBarrier = new AtomicReference<>();
+    private static final AtomicReference<CountDownLatch> uploadStartedLatch = new AtomicReference<>();
 
     @TempDir
     static Path tempLegacyDir;
@@ -84,6 +88,10 @@ class CloudinaryProductImageApiTests {
         mockCloudinaryServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockCloudinaryServer.createContext("/v1_1/test-cloud/image/upload", exchange -> {
             exchange.getRequestBody().readAllBytes();
+            CountDownLatch started = uploadStartedLatch.get();
+            if (started != null) {
+                started.countDown();
+            }
             CyclicBarrier barrier = uploadBarrier.get();
             if (barrier != null) {
                 try {
@@ -91,6 +99,15 @@ class CloudinaryProductImageApiTests {
                 } catch (Exception ignored) {
                     Thread.currentThread().interrupt();
                 }
+            }
+            int status = uploadStatus.get();
+            if (status >= 400) {
+                byte[] errOut = "{\"error\":{\"message\":\"upload_failed\"}}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status, errOut.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(errOut);
+                }
+                return;
             }
             String publicId = "agriconnect/products/it/" + UUID.randomUUID();
             uploadedPublicIds.add(publicId);
@@ -178,7 +195,9 @@ class CloudinaryProductImageApiTests {
         destroyBodies.clear();
         uploadedPublicIds.clear();
         destroyStatus.set(200);
+        uploadStatus.set(200);
         uploadBarrier.set(null);
+        uploadStartedLatch.set(null);
 
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         User user = new User();
@@ -404,6 +423,260 @@ class CloudinaryProductImageApiTests {
 
         assertThat(Files.exists(legacyFile)).isFalse();
         assertThat(destroyBodies).isEmpty();
+    }
+
+    @Test
+    void replaceImage_cloudinaryPrimaryAndSecondaryAndAtFiveLimit_updatesInPlaceAndDeletesOldAsset()
+            throws Exception {
+        MockMultipartFile file = new MockMultipartFile("file", "slot.png", "image/png", VALID_PNG_BYTES);
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                            .file(file)
+                            .param("primary", String.valueOf(i == 0))
+                            .with(farmerJwt(farmer)))
+                    .andExpect(status().isCreated());
+        }
+
+        List<ProductImage> initial = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        assertThat(initial).hasSize(5);
+        ProductImage primarySlot = initial.get(0);
+        ProductImage secondarySlot = initial.get(3);
+        String oldPrimaryKey = primarySlot.getStorageKey();
+        String oldPrimaryUrl = primarySlot.getImageUrl();
+        String oldSecondaryKey = secondarySlot.getStorageKey();
+
+        MockMultipartFile replacementPrimary = new MockMultipartFile(
+                "file", "new-primary.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), primarySlot.getId())
+                        .file(replacementPrimary)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(primarySlot.getId().toString()))
+                .andExpect(jsonPath("$.productId").value(product.getId().toString()))
+                .andExpect(jsonPath("$.primary").value(true))
+                .andExpect(jsonPath("$.sortOrder").value(0))
+                .andExpect(jsonPath("$.storageProvider").value("CLOUDINARY"))
+                .andExpect(jsonPath("$.imageUrl").value(org.hamcrest.Matchers.not(oldPrimaryUrl)));
+
+        MockMultipartFile replacementSecondary = new MockMultipartFile(
+                "file", "new-secondary.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), secondarySlot.getId())
+                        .file(replacementSecondary)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(secondarySlot.getId().toString()))
+                .andExpect(jsonPath("$.primary").value(false))
+                .andExpect(jsonPath("$.sortOrder").value(3))
+                .andExpect(jsonPath("$.storageProvider").value("CLOUDINARY"));
+
+        List<ProductImage> updated = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        assertThat(updated).hasSize(5);
+        assertThat(updated.get(0).getStorageKey()).isNotEqualTo(oldPrimaryKey);
+        assertThat(updated.get(3).getStorageKey()).isNotEqualTo(oldSecondaryKey);
+
+        assertThat(destroyBodies).hasSize(2);
+        assertThat(URLDecoder.decode(destroyBodies.get(0), StandardCharsets.UTF_8))
+                .contains("invalidate=true")
+                .contains("public_id=" + oldPrimaryKey);
+        assertThat(URLDecoder.decode(destroyBodies.get(1), StandardCharsets.UTF_8))
+                .contains("invalidate=true")
+                .contains("public_id=" + oldSecondaryKey);
+    }
+
+    @Test
+    void replaceImage_uploadFailureAndCleanupFailure_behaveSafely() throws Exception {
+        MockMultipartFile initialFile = new MockMultipartFile("file", "init.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(initialFile)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isCreated());
+
+        ProductImage existing = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId()).getFirst();
+        String originalKey = existing.getStorageKey();
+        String originalUrl = existing.getImageUrl();
+
+        // 1. Cloudinary upload failure leaves DB and original asset untouched
+        uploadStatus.set(500);
+        MockMultipartFile replacement = new MockMultipartFile("file", "fail.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), existing.getId())
+                        .file(replacement)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isBadGateway());
+
+        ProductImage afterUploadFail = productImageRepository.findByIdAndProductId(existing.getId(), product.getId()).orElseThrow();
+        assertThat(afterUploadFail.getStorageKey()).isEqualTo(originalKey);
+        assertThat(afterUploadFail.getImageUrl()).isEqualTo(originalUrl);
+        assertThat(destroyBodies).isEmpty();
+
+        // 2. Post-commit old asset cleanup failure does not roll back the committed replacement
+        uploadStatus.set(200);
+        destroyStatus.set(500);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), existing.getId())
+                        .file(replacement)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.imageUrl").value(org.hamcrest.Matchers.not(originalUrl)));
+
+        ProductImage afterCommitted = productImageRepository.findByIdAndProductId(existing.getId(), product.getId()).orElseThrow();
+        assertThat(afterCommitted.getStorageKey()).isNotEqualTo(originalKey);
+        assertThat(destroyBodies).hasSize(1);
+    }
+
+    @Test
+    void replaceImageRollback_compensatesNewAssetOnceWithoutDeletingOldAsset() throws Exception {
+        MockMultipartFile initialFile = new MockMultipartFile("file", "orig.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(initialFile)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isCreated());
+
+        ProductImage existing = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId()).getFirst();
+        String originalKey = existing.getStorageKey();
+        String originalUrl = existing.getImageUrl();
+        uploadedPublicIds.clear();
+        destroyBodies.clear();
+
+        MockMultipartFile replacement = new MockMultipartFile("file", "rb.png", "image/png", VALID_PNG_BYTES);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            productImageService.replace(farmer.getUser().getId(), product.getId(), existing.getId(), replacement);
+            status.setRollbackOnly();
+        });
+
+        assertThat(uploadedPublicIds).hasSize(1);
+        String newUploadedKey = uploadedPublicIds.getFirst();
+        assertThat(destroyBodies).hasSize(1);
+        String destroyed = URLDecoder.decode(destroyBodies.getFirst(), StandardCharsets.UTF_8);
+        assertThat(destroyed).contains("public_id=" + newUploadedKey);
+        assertThat(destroyed).doesNotContain(originalKey);
+
+        ProductImage afterRollback = productImageRepository.findByIdAndProductId(existing.getId(), product.getId()).orElseThrow();
+        assertThat(afterRollback.getStorageKey()).isEqualTo(originalKey);
+        assertThat(afterRollback.getImageUrl()).isEqualTo(originalUrl);
+    }
+
+    @Test
+    void replaceLegacyLocalImage_whileCloudinaryActive_transitionsToCloudinaryAndDeletesOldLocalFile()
+            throws Exception {
+        String legacyFilename = UUID.randomUUID() + ".png";
+        Path legacyFile = tempLegacyDir.resolve(legacyFilename);
+        Files.write(legacyFile, VALID_PNG_BYTES);
+
+        ProductImage legacy = new ProductImage();
+        legacy.setProduct(product);
+        legacy.setImageUrl("/api/product-images/" + legacyFilename);
+        legacy.setStorageProvider(ImageStorageProvider.LOCAL);
+        legacy.setStorageKey(legacyFilename);
+        legacy.setPrimaryImage(true);
+        legacy.setSortOrder(0);
+        legacy = productImageRepository.saveAndFlush(legacy);
+
+        MockMultipartFile replacement = new MockMultipartFile("file", "cloud.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), legacy.getId())
+                        .file(replacement)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageProvider").value("CLOUDINARY"))
+                .andExpect(jsonPath("$.primary").value(true));
+
+        assertThat(Files.exists(legacyFile)).isFalse();
+        assertThat(destroyBodies).isEmpty();
+    }
+
+    @Test
+    void concurrentReplacementsAndConcurrentDelete_preserveConsistencyWithoutOrphans() throws Exception {
+        MockMultipartFile initialFile = new MockMultipartFile("file", "race.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(initialFile)
+                        .with(farmerJwt(farmer)))
+                .andExpect(status().isCreated());
+
+        ProductImage slot = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId()).getFirst();
+        String asset0 = slot.getStorageKey();
+        uploadedPublicIds.clear();
+        destroyBodies.clear();
+
+        // Part A: Two simultaneous replacements serialize under Product PESSIMISTIC_WRITE lock
+        uploadBarrier.set(new CyclicBarrier(2));
+        CountDownLatch replaceLatch = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Throwable> f1 = pool.submit(() -> runConcurrentReplace(replaceLatch, slot.getId(), initialFile));
+            Future<Throwable> f2 = pool.submit(() -> runConcurrentReplace(replaceLatch, slot.getId(), initialFile));
+            replaceLatch.countDown();
+
+            assertThat(f1.get(15, TimeUnit.SECONDS)).isNull();
+            assertThat(f2.get(15, TimeUnit.SECONDS)).isNull();
+        } finally {
+            uploadBarrier.set(null);
+            pool.shutdownNow();
+        }
+
+        ProductImage afterConcurrentReplace = productImageRepository
+                .findByIdAndProductId(slot.getId(), product.getId()).orElseThrow();
+        String winningKey = afterConcurrentReplace.getStorageKey();
+        assertThat(uploadedPublicIds).hasSize(2);
+        assertThat(destroyBodies).hasSize(2);
+        List<String> destroyedKeys = destroyBodies.stream()
+                .map(b -> URLDecoder.decode(b, StandardCharsets.UTF_8))
+                .toList();
+        assertThat(destroyedKeys.stream().anyMatch(b -> b.contains("public_id=" + asset0))).isTrue();
+        assertThat(destroyedKeys.stream().noneMatch(b -> b.contains("public_id=" + winningKey))).isTrue();
+
+        // Part B: Replace passes pre-check and uploads to Cloudinary, then loses race against concurrent delete ->
+        // throws 404 and compensates (destroys) the newly uploaded Cloudinary asset without leaving orphans.
+        uploadedPublicIds.clear();
+        destroyBodies.clear();
+        CountDownLatch uploadArrived = new CountDownLatch(1);
+        uploadStartedLatch.set(uploadArrived);
+        uploadBarrier.set(new CyclicBarrier(2));
+
+        ExecutorService single = Executors.newSingleThreadExecutor();
+        try {
+            Future<Throwable> replaceFuture = single.submit(() -> {
+                try {
+                    productImageService.replace(farmer.getUser().getId(), product.getId(), slot.getId(), initialFile);
+                    return null;
+                } catch (Throwable ex) {
+                    return ex;
+                }
+            });
+            assertThat(uploadArrived.await(5, TimeUnit.SECONDS)).isTrue();
+            productImageService.delete(farmer.getUser().getId(), product.getId(), slot.getId());
+            uploadBarrier.get().await(5, TimeUnit.SECONDS);
+
+            Throwable raceError = replaceFuture.get(15, TimeUnit.SECONDS);
+            assertThat(raceError)
+                    .isInstanceOf(ResourceNotFoundException.class)
+                    .hasMessage("Product image not found");
+        } finally {
+            uploadBarrier.set(null);
+            uploadStartedLatch.set(null);
+            single.shutdownNow();
+        }
+
+        assertThat(productImageRepository.countByProductId(product.getId())).isZero();
+        assertThat(uploadedPublicIds).hasSize(1);
+        assertThat(destroyBodies).hasSize(2);
+        List<String> partBDestroyed = destroyBodies.stream()
+                .map(b -> URLDecoder.decode(b, StandardCharsets.UTF_8))
+                .toList();
+        assertThat(partBDestroyed.stream().anyMatch(b -> b.contains("public_id=" + winningKey))).isTrue();
+        assertThat(partBDestroyed.stream().anyMatch(b -> b.contains("public_id=" + uploadedPublicIds.getFirst()))).isTrue();
+    }
+
+    private Throwable runConcurrentReplace(CountDownLatch startLatch, UUID imageId, MockMultipartFile file) {
+        try {
+            startLatch.await();
+            productImageService.replace(farmer.getUser().getId(), product.getId(), imageId, file);
+            return null;
+        } catch (Throwable ex) {
+            return ex;
+        }
     }
 
     private Throwable runConcurrentUpload(CountDownLatch startLatch, MockMultipartFile file) {

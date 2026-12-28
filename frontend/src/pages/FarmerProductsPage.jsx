@@ -6,8 +6,10 @@ import StatusBadge from '../components/StatusBadge';
 import {
   deleteProductImage,
   fetchProductImages,
+  replaceProductImage,
   setPrimaryProductImage,
   uploadProductImage,
+  validateProductImageFile,
 } from '../utils/farmerProductImages';
 
 const EMPTY_PRODUCT = {
@@ -33,6 +35,7 @@ export default function FarmerProductsPage() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [isPrimaryImage, setIsPrimaryImage] = useState(true);
   const [updatingImageId, setUpdatingImageId] = useState(null);
+  const [updatingImageAction, setUpdatingImageAction] = useState(null);
 
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -170,6 +173,7 @@ export default function FarmerProductsPage() {
     setErrorMsg('');
     setStatusMsg('');
     setUpdatingImageId(imageId);
+    setUpdatingImageAction('primary');
     try {
       await setPrimaryProductImage(productId, imageId);
       setStatusMsg('Primary product image updated.');
@@ -178,6 +182,32 @@ export default function FarmerProductsPage() {
       setErrorMsg(extractApiError(err, 'Could not update primary image.').message);
     } finally {
       setUpdatingImageId(null);
+      setUpdatingImageAction(null);
+    }
+  };
+
+  const handleReplaceImage = async (productId, imageId, file) => {
+    if (!productId || !imageId || updatingImageId) return;
+    setErrorMsg('');
+    setStatusMsg('');
+
+    const validation = validateProductImageFile(file);
+    if (!validation.valid) {
+      setErrorMsg(validation.message);
+      return;
+    }
+
+    setUpdatingImageId(imageId);
+    setUpdatingImageAction('replace');
+    try {
+      await replaceProductImage(productId, imageId, file);
+      setStatusMsg('Product image replaced.');
+      await openImages(productId);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Image replacement failed (only PNG/JPG/WEBP under 5MB allowed).').message);
+    } finally {
+      setUpdatingImageId(null);
+      setUpdatingImageAction(null);
     }
   };
 
@@ -185,6 +215,7 @@ export default function FarmerProductsPage() {
     setErrorMsg('');
     setStatusMsg('');
     setUpdatingImageId(imageId);
+    setUpdatingImageAction('delete');
     try {
       await deleteProductImage(productId, imageId);
       setStatusMsg('Image deleted.');
@@ -193,6 +224,7 @@ export default function FarmerProductsPage() {
       setErrorMsg(extractApiError(err, 'Could not delete image.').message);
     } finally {
       setUpdatingImageId(null);
+      setUpdatingImageAction(null);
     }
   };
 
@@ -389,10 +421,12 @@ export default function FarmerProductsPage() {
         onPrimaryToggle={setIsPrimaryImage}
         onFileChange={setSelectedFile}
         onUpload={handleUploadImage}
+        onReplace={handleReplaceImage}
         onSetPrimary={handleSetPrimaryImage}
         onDelete={handleDeleteImage}
         onClose={() => setImagePanel({ productId: null, images: [] })}
         updatingImageId={updatingImageId}
+        updatingImageAction={updatingImageAction}
       />
 
       <section className="card table-container">

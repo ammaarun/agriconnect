@@ -10,6 +10,8 @@ public interface ProductImageService {
 
     ProductImageResponse upload(UUID userId, UUID productId, MultipartFile file, boolean primary);
 
+    ProductImageResponse replace(UUID userId, UUID productId, UUID imageId, MultipartFile file);
+
     List<ProductImageResponse> list(UUID userId, UUID productId);
 
     ProductImageResponse setPrimary(UUID userId, UUID productId, UUID imageId);

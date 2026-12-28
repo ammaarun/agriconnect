@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -46,6 +47,16 @@ public class FarmerProductImageController {
     public List<ProductImageResponse> list(@AuthenticationPrincipal Jwt jwt,
                                            @PathVariable UUID productId) {
         return productImageService.list(UUID.fromString(jwt.getSubject()), productId);
+    }
+
+    @PutMapping(value = "/{imageId}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ProductImageResponse replace(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID productId,
+            @PathVariable UUID imageId,
+            @RequestParam("file") MultipartFile file) {
+        return productImageService.replace(
+                UUID.fromString(jwt.getSubject()), productId, imageId, file);
     }
 
     @PatchMapping("/{imageId}/primary")

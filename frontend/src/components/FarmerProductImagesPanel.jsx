@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { resolveImageUrl } from '../api/client.js';
 import { getImageActionState } from '../utils/farmerProductImages.js';
 
@@ -8,14 +9,37 @@ export default function FarmerProductImagesPanel({
   onPrimaryToggle,
   onFileChange,
   onUpload,
+  onReplace,
   onSetPrimary,
   onDelete,
   onClose,
   updatingImageId = null,
+  updatingImageAction = null,
 }) {
+  const replaceInputRef = useRef(null);
+  const replaceTargetIdRef = useRef(null);
+
   if (!productId) {
     return null;
   }
+
+  const handleOpenReplacePicker = (imageId) => {
+    if (updatingImageId || !replaceInputRef.current) {
+      return;
+    }
+    replaceTargetIdRef.current = imageId;
+    replaceInputRef.current.click();
+  };
+
+  const handleReplaceInputChange = (e) => {
+    const file = e.target.files?.[0] || null;
+    const targetImageId = replaceTargetIdRef.current;
+    e.target.value = '';
+    replaceTargetIdRef.current = null;
+    if (file && targetImageId && onReplace) {
+      onReplace(productId, targetImageId, file);
+    }
+  };
 
   return (
     <section className="card">
@@ -25,6 +49,15 @@ export default function FarmerProductImagesPanel({
           Close
         </button>
       </div>
+      <input
+        ref={replaceInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        aria-label="Select replacement product image"
+        disabled={Boolean(updatingImageId)}
+        onChange={handleReplaceInputChange}
+        style={{ display: 'none' }}
+      />
       <form
         onSubmit={onUpload}
         style={{
@@ -55,9 +88,9 @@ export default function FarmerProductImagesPanel({
       </form>
       <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
         {images.map((img) => {
-          const actionState = getImageActionState(img, updatingImageId);
+          const actionState = getImageActionState(img, updatingImageId, updatingImageAction);
           return (
-            <div key={img.id} className="card" style={{ padding: '0.5rem', width: '190px' }}>
+            <div key={img.id} className="card" style={{ padding: '0.5rem', width: '220px' }}>
               <img
                 src={resolveImageUrl(img.imageUrl)}
                 alt="Product"
@@ -87,11 +120,19 @@ export default function FarmerProductImagesPanel({
                 )}
                 <button
                   type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={actionState.disabled || Boolean(updatingImageId)}
+                  onClick={() => handleOpenReplacePicker(img.id)}
+                >
+                  {actionState.replaceLabel}
+                </button>
+                <button
+                  type="button"
                   className="btn btn-ghost btn-sm"
                   disabled={actionState.disabled}
                   onClick={() => onDelete(productId, img.id)}
                 >
-                  Delete
+                  {actionState.deleteLabel}
                 </button>
               </div>
             </div>

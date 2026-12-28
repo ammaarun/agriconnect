@@ -29,6 +29,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class ProductImageServiceImpl implements ProductImageService {
@@ -114,16 +115,7 @@ public class ProductImageServiceImpl implements ProductImageService {
 
         try {
             return writeTx.execute(status -> {
-                if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                        @Override
-                        public void afterCompletion(int completionStatus) {
-                            if (completionStatus != STATUS_COMMITTED && compensated.compareAndSet(false, true)) {
-                                compensateStoredUpload(productId, stored);
-                            }
-                        }
-                    });
-                }
+                registerUploadCompensation(productId, stored, compensated);
 
                 // Serialize concurrent uploads per product and recheck ownership, status, and 5-image cap
                 Product lockedProduct = findOwnedProduct(userId, productId, true);
@@ -155,6 +147,61 @@ public class ProductImageServiceImpl implements ProductImageService {
             }
             throw ex;
         }
+    }
+
+    @Override
+    public ProductImageResponse replace(UUID userId, UUID productId, UUID imageId, MultipartFile file) {
+        // Short read-only pre-check releases DB connection before validating/uploading externally
+        readTx.executeWithoutResult(status -> {
+            Product product = findOwnedProduct(userId, productId, false);
+            assertReplaceAllowed(product);
+            productImageRepository.findByIdAndProductId(imageId, productId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
+        });
+
+        fileValidator.validate(file);
+
+        // External storage upload executes completely outside any database write transaction
+        FileStorageService.StoredProductImage stored = fileStorageService.storeProductImage(file, productId);
+        AtomicBoolean compensated = new AtomicBoolean(false);
+        AtomicReference<CleanupTarget> oldTargetRef = new AtomicReference<>();
+
+        ProductImageResponse response;
+        try {
+            response = writeTx.execute(status -> {
+                registerUploadCompensation(productId, stored, compensated);
+
+                // Serialize concurrent mutations on this product and capture latest asset metadata inside the lock
+                Product lockedProduct = findOwnedProduct(userId, productId, true);
+                assertReplaceAllowed(lockedProduct);
+                ProductImage existing = productImageRepository.findByIdAndProductId(imageId, productId)
+                        .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
+
+                CleanupTarget oldTarget = new CleanupTarget(
+                        existing.getStorageProvider(), existing.getStorageKey(), existing.getImageUrl());
+                oldTargetRef.set(oldTarget);
+
+                existing.setImageUrl(stored.imageUrl());
+                existing.setStorageProvider(stored.storageProvider());
+                existing.setStorageKey(stored.storageKey());
+
+                ProductImage saved = productImageRepository.saveAndFlush(existing);
+                registerPostCommitDelete(productId, imageId, oldTarget);
+                return productImageMapper.toResponse(saved);
+            });
+        } catch (RuntimeException ex) {
+            if (compensated.compareAndSet(false, true)) {
+                compensateStoredUpload(productId, stored);
+            }
+            throw ex;
+        }
+
+        // When no Spring transaction synchronization is active (for example plain unit tests), clean up old asset immediately.
+        CleanupTarget oldTarget = oldTargetRef.get();
+        if (oldTarget != null && !TransactionSynchronizationManager.isSynchronizationActive() && oldTarget.markExecuted()) {
+            executePostCommitDelete(productId, imageId, oldTarget);
+        }
+        return response;
     }
 
     @Override
@@ -207,16 +254,7 @@ public class ProductImageServiceImpl implements ProductImageService {
                 }
             }
 
-            if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        if (cleanupTarget.markExecuted()) {
-                            executePostCommitDelete(productId, imageId, cleanupTarget);
-                        }
-                    }
-                });
-            }
+            registerPostCommitDelete(productId, imageId, cleanupTarget);
             return cleanupTarget;
         });
 
@@ -226,12 +264,46 @@ public class ProductImageServiceImpl implements ProductImageService {
         }
     }
 
+    private void registerUploadCompensation(UUID productId,
+                                            FileStorageService.StoredProductImage stored,
+                                            AtomicBoolean compensated) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int completionStatus) {
+                    if (completionStatus != STATUS_COMMITTED && compensated.compareAndSet(false, true)) {
+                        compensateStoredUpload(productId, stored);
+                    }
+                }
+            });
+        }
+    }
+
+    private void registerPostCommitDelete(UUID productId, UUID imageId, CleanupTarget cleanupTarget) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    if (cleanupTarget.markExecuted()) {
+                        executePostCommitDelete(productId, imageId, cleanupTarget);
+                    }
+                }
+            });
+        }
+    }
+
     private void assertUploadAllowed(Product product, long currentImageCount) {
         if (!product.isActive()) {
             throw new InvalidStateException("Cannot upload images for a deleted product");
         }
         if (currentImageCount >= MAX_IMAGES_PER_PRODUCT) {
             throw new BadRequestException("A product can have at most " + MAX_IMAGES_PER_PRODUCT + " images");
+        }
+    }
+
+    private void assertReplaceAllowed(Product product) {
+        if (!product.isActive()) {
+            throw new InvalidStateException("Cannot replace images for a deleted product");
         }
     }
 
@@ -249,7 +321,7 @@ public class ProductImageServiceImpl implements ProductImageService {
         try {
             fileStorageService.deleteProductImage(target.provider(), target.storageKey(), target.imageUrl());
         } catch (RuntimeException cleanupEx) {
-            log.error("Post-commit image cleanup failed (DB deletion already committed) for productId={}, imageId={}, provider={}, storageKey={}",
+            log.error("Post-commit image cleanup failed (DB changes already committed; orphaned asset requires reconciliation) for productId={}, imageId={}, provider={}, storageKey={}",
                     productId, imageId, target.provider(), target.storageKey(), cleanupEx);
         }
     }

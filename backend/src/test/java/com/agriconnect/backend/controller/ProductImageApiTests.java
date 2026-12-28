@@ -23,6 +23,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -304,6 +305,135 @@ class ProductImageApiTests {
 
         mockMvc.perform(get("/api/product-images/{name}", UUID.randomUUID() + ".png"))
                 .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void replaceImage_localProvider_updatesFilePreservesPrimaryAndSortAndUpdatesPublicProduct() throws Exception {
+        product.setApprovalStatus(ApprovalStatus.APPROVED);
+        product = productRepository.saveAndFlush(product);
+
+        MockMultipartFile first = new MockMultipartFile("file", "first.png", "image/png", VALID_PNG_BYTES);
+        MockMultipartFile second = new MockMultipartFile("file", "second.jpg", "image/jpeg", VALID_JPEG_BYTES);
+
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(first)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated());
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(second)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated());
+
+        List<ProductImage> initial = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
+        ProductImage primaryImage = initial.get(0);
+        String oldFilename = primaryImage.getStorageKey();
+        assertThat(Files.exists(tempUploadDir.resolve(oldFilename))).isTrue();
+
+        MockMultipartFile replacement = new MockMultipartFile("file", "replaced.jpg", "image/jpeg", VALID_JPEG_BYTES);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), primaryImage.getId())
+                        .file(replacement)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(primaryImage.getId().toString()))
+                .andExpect(jsonPath("$.primary").value(true))
+                .andExpect(jsonPath("$.sortOrder").value(0))
+                .andExpect(jsonPath("$.storageProvider").value("LOCAL"))
+                .andExpect(jsonPath("$.imageUrl").value(org.hamcrest.Matchers.not(primaryImage.getImageUrl())));
+
+        assertThat(Files.exists(tempUploadDir.resolve(oldFilename))).isFalse();
+
+        ProductImage updated = productImageRepository.findByIdAndProductId(primaryImage.getId(), product.getId()).orElseThrow();
+        String newFilename = updated.getStorageKey();
+        assertThat(Files.exists(tempUploadDir.resolve(newFilename))).isTrue();
+
+        mockMvc.perform(get(updated.getImageUrl()))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_JPEG))
+                .andExpect(content().bytes(VALID_JPEG_BYTES));
+
+        mockMvc.perform(get("/api/products/{id}", product.getId()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.images[0].id").value(primaryImage.getId().toString()))
+                .andExpect(jsonPath("$.images[0].primary").value(true))
+                .andExpect(jsonPath("$.images[0].imageUrl").value(updated.getImageUrl()));
+    }
+
+    @Test
+    void replaceImage_validationAuthOwnershipMissingAndInactive_rejectedWithoutMutation() throws Exception {
+        MockMultipartFile validFile = new MockMultipartFile("file", "mango.png", "image/png", VALID_PNG_BYTES);
+        mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
+                        .file(validFile)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isCreated());
+
+        ProductImage saved = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId()).getFirst();
+        String originalUrl = saved.getImageUrl();
+
+        // Unauthenticated
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), saved.getId())
+                        .file(validFile))
+                .andExpect(status().isUnauthorized());
+
+        // Consumer role rejected
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), saved.getId())
+                        .file(validFile)
+                        .with(jwt().jwt(b -> b.subject(UUID.randomUUID().toString()))
+                                .authorities(new SimpleGrantedAuthority("ROLE_CONSUMER"))))
+                .andExpect(status().isForbidden());
+
+        // Cross-farmer rejected
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), saved.getId())
+                        .file(validFile)
+                        .with(farmerJwt(otherFarmer)))
+                .andExpect(status().isForbidden());
+
+        // Cross-product or missing imageId -> 404
+        Product secondProduct = createProduct(ownerFarmer, product.getCategory(), "Phase7 Second Mango", true);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        secondProduct.getId(), saved.getId())
+                        .file(validFile)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isNotFound());
+
+        // Invalid spoofed image & oversized image -> 400
+        MockMultipartFile spoofed = new MockMultipartFile("file", "fake.jpg", "image/jpeg", "not-jpeg".getBytes());
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), saved.getId())
+                        .file(spoofed)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest());
+
+        byte[] overLimit = new byte[(5 * 1024 * 1024) + 10];
+        System.arraycopy(VALID_PNG_BYTES, 0, overLimit, 0, VALID_PNG_BYTES.length);
+        MockMultipartFile oversized = new MockMultipartFile("file", "huge.png", "image/png", overLimit);
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        product.getId(), saved.getId())
+                        .file(oversized)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("File size exceeds the 5 MB limit"));
+
+        // Soft-deleted product -> 409
+        ProductImage deletedProductImg = new ProductImage();
+        deletedProductImg.setProduct(deletedProduct);
+        deletedProductImg.setImageUrl("/api/product-images/" + UUID.randomUUID() + ".png");
+        deletedProductImg.setPrimaryImage(true);
+        deletedProductImg.setSortOrder(0);
+        deletedProductImg = productImageRepository.saveAndFlush(deletedProductImg);
+
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/farmer/products/{id}/images/{imageId}",
+                        deletedProduct.getId(), deletedProductImg.getId())
+                        .file(validFile)
+                        .with(farmerJwt(ownerFarmer)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("Cannot replace images for a deleted product"));
+
+        ProductImage untouched = productImageRepository.findByIdAndProductId(saved.getId(), product.getId()).orElseThrow();
+        assertThat(untouched.getImageUrl()).isEqualTo(originalUrl);
     }
 
     private JwtRequestPostProcessor farmerJwt(FarmerProfile farmer) {

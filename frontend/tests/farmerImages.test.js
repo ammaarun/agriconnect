@@ -5,8 +5,11 @@ import {
   deleteProductImage,
   fetchProductImages,
   getImageActionState,
+  MAX_PRODUCT_IMAGE_BYTES,
+  replaceProductImage,
   setPrimaryProductImage,
   uploadProductImage,
+  validateProductImageFile,
 } from '../src/utils/farmerProductImages.js';
 
 test('getImageActionState shows Set as Primary only for non-primary images', () => {
@@ -109,4 +112,69 @@ test('fetchProductImages, uploadProductImage, and deleteProductImage preserve ex
   assert.equal(ops[1][1], '/farmer/products/prod-1/images?primary=false');
   assert.equal(ops[1][3], 'multipart/form-data');
   assert.deepEqual(ops[2], ['DELETE', '/farmer/products/prod-1/images/img-1']);
+});
+
+test('replaceProductImage sends PUT multipart request and preserves response metadata', async () => {
+  globalThis.FormData = globalThis.FormData || class {
+    constructor() {
+      this.entries = [];
+    }
+    append(k, v) {
+      this.entries.push([k, v]);
+    }
+  };
+
+  const calls = [];
+  const mockClient = {
+    async put(url, body, config) {
+      calls.push([url, body, config?.headers?.['Content-Type']]);
+      return {
+        data: {
+          id: 'img-1',
+          productId: 'prod-1',
+          imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/replaced.png',
+          primary: true,
+          sortOrder: 0,
+        },
+      };
+    },
+  };
+
+  const updated = await replaceProductImage('prod-1', 'img-1', { name: 'new.png' }, mockClient);
+  assert.equal(updated.id, 'img-1');
+  assert.equal(updated.primary, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '/farmer/products/prod-1/images/img-1');
+  assert.equal(calls[0][2], 'multipart/form-data');
+});
+
+test('getImageActionState and validateProductImageFile handle replace busy state and validation errors', async () => {
+  const replacingState = getImageActionState({ id: 'img-1', primary: true }, 'img-1', 'replace');
+  assert.equal(replacingState.disabled, true);
+  assert.equal(replacingState.replaceLabel, 'Replacing...');
+
+  const idleState = getImageActionState({ id: 'img-1', primary: false }, null, null);
+  assert.equal(idleState.disabled, false);
+  assert.equal(idleState.replaceLabel, 'Replace Image');
+
+  assert.equal(validateProductImageFile(null).valid, false);
+  assert.equal(validateProductImageFile({ size: 0, type: 'image/png' }).valid, false);
+  assert.equal(validateProductImageFile({ size: MAX_PRODUCT_IMAGE_BYTES + 1, type: 'image/png' }).valid, false);
+  assert.equal(validateProductImageFile({ size: 1024, type: 'image/svg+xml' }).valid, false);
+  assert.equal(validateProductImageFile({ size: 1024, type: 'image/webp', name: 'ok.webp' }).valid, true);
+
+  const mockClient = {
+    async put() {
+      const error = new Error('Request failed');
+      error.response = { data: { message: 'Image storage service is temporarily unavailable.' } };
+      throw error;
+    },
+  };
+  await assert.rejects(
+    async () => replaceProductImage('prod-1', 'img-1', { name: 'bad.png' }, mockClient),
+    (err) => {
+      assert.equal(extractApiError(err, 'Fallback').message, 'Image storage service is temporarily unavailable.');
+      return true;
+    }
+  );
 });

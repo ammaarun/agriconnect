@@ -7,6 +7,7 @@ import com.agriconnect.backend.entity.ProductImage;
 import com.agriconnect.backend.entity.User;
 import com.agriconnect.backend.enums.ApprovalStatus;
 import com.agriconnect.backend.enums.FarmingType;
+import com.agriconnect.backend.enums.ImageStorageProvider;
 import com.agriconnect.backend.enums.MeasurementUnit;
 import com.agriconnect.backend.enums.Role;
 import com.agriconnect.backend.repository.CategoryRepository;
@@ -14,6 +15,8 @@ import com.agriconnect.backend.repository.FarmerProfileRepository;
 import com.agriconnect.backend.repository.ProductImageRepository;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.UserRepository;
+import com.agriconnect.backend.support.ImageTestFixtures;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -28,11 +31,11 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -49,7 +52,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Transactional
 class ProductImageApiTests {
 
     @TempDir
@@ -78,33 +80,49 @@ class ProductImageApiTests {
     @Autowired
     private ProductImageRepository productImageRepository;
 
+    private final List<UUID> createdProductIds = new ArrayList<>();
+    private final List<UUID> createdCategoryIds = new ArrayList<>();
+    private final List<UUID> createdFarmerIds = new ArrayList<>();
+    private final List<UUID> createdUserIds = new ArrayList<>();
+
     private FarmerProfile ownerFarmer;
     private FarmerProfile otherFarmer;
     private Product product;
     private Product deletedProduct;
 
-    private static final byte[] VALID_PNG_BYTES = new byte[]{
-            (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R'
-    };
-
-    private static final byte[] VALID_JPEG_BYTES = new byte[]{
-            (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'
-    };
+    private static final byte[] VALID_PNG_BYTES = ImageTestFixtures.validPngBytes();
+    private static final byte[] VALID_JPEG_BYTES = ImageTestFixtures.validJpegBytes();
 
     @BeforeEach
     void setUp() {
-        ownerFarmer = createFarmer("phase7.owner@test.local", "Phase7 Owner Farm");
-        otherFarmer = createFarmer("phase7.other@test.local", "Phase7 Other Farm");
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        ownerFarmer = createFarmer("phase7.owner." + suffix + "@test.local", "Phase7 Owner Farm");
+        otherFarmer = createFarmer("phase7.other." + suffix + "@test.local", "Phase7 Other Farm");
 
         Category category = new Category();
-        category.setName("Phase7 Fruits");
-        category.setSlug("phase7-fruits");
+        category.setName("Phase7 Fruits " + suffix);
+        category.setSlug("phase7-fruits-" + suffix);
         category.setActive(true);
         category = categoryRepository.saveAndFlush(category);
+        createdCategoryIds.add(category.getId());
 
         product = createProduct(ownerFarmer, category, "Phase7 Alphonso Mango", true);
         deletedProduct = createProduct(ownerFarmer, category, "Phase7 Deleted Mango", false);
+    }
+
+    @AfterEach
+    void tearDown() {
+        for (UUID productId : createdProductIds) {
+            productImageRepository.deleteAll(productImageRepository.findByProductIdOrderBySortOrderAsc(productId));
+        }
+        productRepository.deleteAllById(createdProductIds);
+        categoryRepository.deleteAllById(createdCategoryIds);
+        farmerProfileRepository.deleteAllById(createdFarmerIds);
+        userRepository.deleteAllById(createdUserIds);
+        createdProductIds.clear();
+        createdCategoryIds.clear();
+        createdFarmerIds.clear();
+        createdUserIds.clear();
     }
 
     @Test
@@ -119,6 +137,7 @@ class ProductImageApiTests {
                 .andExpect(jsonPath("$.productId").value(product.getId().toString()))
                 .andExpect(jsonPath("$.primary").value(true))
                 .andExpect(jsonPath("$.sortOrder").value(0))
+                .andExpect(jsonPath("$.storageProvider").value("LOCAL"))
                 .andReturn();
 
         List<ProductImage> saved = productImageRepository.findByProductIdOrderBySortOrderAsc(product.getId());
@@ -128,6 +147,8 @@ class ProductImageApiTests {
         assertThat(imageUrl).doesNotContain("evil-name");
 
         String storedFilename = imageUrl.substring("/api/product-images/".length());
+        assertThat(saved.getFirst().getStorageProvider()).isEqualTo(ImageStorageProvider.LOCAL);
+        assertThat(saved.getFirst().getStorageKey()).isEqualTo(storedFilename);
         assertThat(Files.exists(tempUploadDir.resolve(storedFilename))).isTrue();
 
         // Public serving works without authentication and returns nosniff + exact bytes
@@ -142,7 +163,6 @@ class ProductImageApiTests {
 
     @Test
     void uploadImage_invalidTypeSpoofedMagicBytesEmptyOrOversized_rejected() throws Exception {
-        // Spoofed content-type (plain text claiming image/jpeg)
         MockMultipartFile spoofed = new MockMultipartFile(
                 "file", "fake.jpg", "image/jpeg", "not-actually-a-jpeg".getBytes());
         mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
@@ -152,7 +172,6 @@ class ProductImageApiTests {
                 .andExpect(jsonPath("$.message")
                         .value("File content does not match a valid JPEG, PNG, or WebP image"));
 
-        // Unsupported SVG MIME type
         MockMultipartFile svg = new MockMultipartFile(
                 "file", "xss.svg", "image/svg+xml", "<svg/>".getBytes());
         mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
@@ -161,7 +180,6 @@ class ProductImageApiTests {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value("Only JPEG, PNG, and WebP images are allowed"));
 
-        // Empty file
         MockMultipartFile empty = new MockMultipartFile(
                 "file", "empty.png", "image/png", new byte[0]);
         mockMvc.perform(multipart("/api/farmer/products/{id}/images", product.getId())
@@ -169,7 +187,6 @@ class ProductImageApiTests {
                         .with(farmerJwt(ownerFarmer)))
                 .andExpect(status().isBadRequest());
 
-        // Over 5 MB
         byte[] overLimit = new byte[(5 * 1024 * 1024) + 10];
         System.arraycopy(VALID_PNG_BYTES, 0, overLimit, 0, VALID_PNG_BYTES.length);
         MockMultipartFile oversized = new MockMultipartFile(
@@ -258,14 +275,12 @@ class ProductImageApiTests {
         ProductImage first = images.get(0);
         ProductImage second = images.get(1);
 
-        // Switch primary to second image
         mockMvc.perform(patch("/api/farmer/products/{id}/images/{imageId}/primary",
                         product.getId(), second.getId())
                         .with(farmerJwt(ownerFarmer)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.primary").value(true));
 
-        // Delete second (currently primary) -> first is promoted back to primary, disk file removed
         String secondFilename = second.getImageUrl().substring("/api/product-images/".length());
         assertThat(Files.exists(tempUploadDir.resolve(secondFilename))).isTrue();
 
@@ -305,6 +320,7 @@ class ProductImageApiTests {
         user.setPhone("9876543210");
         user.setRole(Role.FARMER);
         user = userRepository.saveAndFlush(user);
+        createdUserIds.add(user.getId());
 
         FarmerProfile profile = new FarmerProfile();
         profile.setUser(user);
@@ -312,7 +328,9 @@ class ProductImageApiTests {
         profile.setCity("Ratnagiri");
         profile.setState("Maharashtra");
         profile.setApprovalStatus(ApprovalStatus.APPROVED);
-        return farmerProfileRepository.saveAndFlush(profile);
+        profile = farmerProfileRepository.saveAndFlush(profile);
+        createdFarmerIds.add(profile.getId());
+        return profile;
     }
 
     private Product createProduct(FarmerProfile farmer, Category category, String name, boolean active) {
@@ -325,6 +343,8 @@ class ProductImageApiTests {
         p.setAvailableQuantity(new BigDecimal("25.00"));
         p.setFarmingType(FarmingType.ORGANIC);
         p.setActive(active);
-        return productRepository.saveAndFlush(p);
+        p = productRepository.saveAndFlush(p);
+        createdProductIds.add(p.getId());
+        return p;
     }
 }

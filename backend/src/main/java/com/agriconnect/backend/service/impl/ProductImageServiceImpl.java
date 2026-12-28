@@ -4,6 +4,7 @@ import com.agriconnect.backend.dto.ProductImageResponse;
 import com.agriconnect.backend.entity.FarmerProfile;
 import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.entity.ProductImage;
+import com.agriconnect.backend.enums.ImageStorageProvider;
 import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.InvalidStateException;
 import com.agriconnect.backend.exception.ResourceNotFoundException;
@@ -13,125 +14,244 @@ import com.agriconnect.backend.repository.ProductImageRepository;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.service.FileStorageService;
 import com.agriconnect.backend.service.ProductImageService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class ProductImageServiceImpl implements ProductImageService {
 
+    private static final Logger log = LoggerFactory.getLogger(ProductImageServiceImpl.class);
     public static final int MAX_IMAGES_PER_PRODUCT = 5;
-    private static final String IMAGE_URL_PREFIX = "/api/product-images/";
 
     private final ProductRepository productRepository;
     private final FarmerProfileRepository farmerProfileRepository;
     private final ProductImageRepository productImageRepository;
     private final FileStorageService fileStorageService;
     private final ProductImageMapper productImageMapper;
+    private final ProductImageFileValidator fileValidator;
+    private final TransactionOperations readTx;
+    private final TransactionOperations writeTx;
+
+    @Autowired
+    public ProductImageServiceImpl(ProductRepository productRepository,
+                                   FarmerProfileRepository farmerProfileRepository,
+                                   ProductImageRepository productImageRepository,
+                                   FileStorageService fileStorageService,
+                                   ProductImageMapper productImageMapper,
+                                   ProductImageFileValidator fileValidator,
+                                   PlatformTransactionManager transactionManager) {
+        this(
+                productRepository,
+                farmerProfileRepository,
+                productImageRepository,
+                fileStorageService,
+                productImageMapper,
+                fileValidator,
+                buildReadTemplate(transactionManager),
+                buildWriteTemplate(transactionManager));
+    }
 
     public ProductImageServiceImpl(ProductRepository productRepository,
                                    FarmerProfileRepository farmerProfileRepository,
                                    ProductImageRepository productImageRepository,
                                    FileStorageService fileStorageService,
                                    ProductImageMapper productImageMapper) {
+        this(
+                productRepository,
+                farmerProfileRepository,
+                productImageRepository,
+                fileStorageService,
+                productImageMapper,
+                new ProductImageFileValidator(),
+                TransactionOperations.withoutTransaction(),
+                TransactionOperations.withoutTransaction());
+    }
+
+    public ProductImageServiceImpl(ProductRepository productRepository,
+                                   FarmerProfileRepository farmerProfileRepository,
+                                   ProductImageRepository productImageRepository,
+                                   FileStorageService fileStorageService,
+                                   ProductImageMapper productImageMapper,
+                                   ProductImageFileValidator fileValidator,
+                                   TransactionOperations readTx,
+                                   TransactionOperations writeTx) {
         this.productRepository = productRepository;
         this.farmerProfileRepository = farmerProfileRepository;
         this.productImageRepository = productImageRepository;
         this.fileStorageService = fileStorageService;
         this.productImageMapper = productImageMapper;
+        this.fileValidator = fileValidator != null ? fileValidator : new ProductImageFileValidator();
+        this.readTx = readTx != null ? readTx : TransactionOperations.withoutTransaction();
+        this.writeTx = writeTx != null ? writeTx : TransactionOperations.withoutTransaction();
     }
 
     @Override
-    @Transactional
     public ProductImageResponse upload(UUID userId, UUID productId, MultipartFile file, boolean primary) {
-        Product product = findOwnedProduct(userId, productId);
-        if (!product.isActive()) {
-            throw new InvalidStateException("Cannot upload images for a deleted product");
-        }
+        // Short read-only pre-check releases DB connection before validating/uploading externally
+        readTx.executeWithoutResult(status -> {
+            Product product = findOwnedProduct(userId, productId, false);
+            assertUploadAllowed(product, productImageRepository.countByProductId(productId));
+        });
 
-        List<ProductImage> existingImages = productImageRepository.findByProductIdOrderBySortOrderAsc(productId);
-        if (existingImages.size() >= MAX_IMAGES_PER_PRODUCT) {
-            throw new BadRequestException("A product can have at most " + MAX_IMAGES_PER_PRODUCT + " images");
-        }
+        fileValidator.validate(file);
 
-        boolean shouldBePrimary = existingImages.isEmpty() || primary;
-        int nextSortOrder = existingImages.isEmpty()
-                ? 0
-                : existingImages.getLast().getSortOrder() + 1;
-
-        String filename = fileStorageService.storeProductImage(file);
-        String imageUrl = IMAGE_URL_PREFIX + filename;
+        // External storage upload executes completely outside any database write transaction
+        FileStorageService.StoredProductImage stored = fileStorageService.storeProductImage(file, productId);
+        AtomicBoolean compensated = new AtomicBoolean(false);
 
         try {
-            if (shouldBePrimary) {
-                clearCurrentPrimary(productId);
-            }
+            return writeTx.execute(status -> {
+                if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void afterCompletion(int completionStatus) {
+                            if (completionStatus != STATUS_COMMITTED && compensated.compareAndSet(false, true)) {
+                                compensateStoredUpload(productId, stored);
+                            }
+                        }
+                    });
+                }
 
-            ProductImage image = new ProductImage();
-            image.setProduct(product);
-            image.setImageUrl(imageUrl);
-            image.setPrimaryImage(shouldBePrimary);
-            image.setSortOrder(nextSortOrder);
+                // Serialize concurrent uploads per product and recheck ownership, status, and 5-image cap
+                Product lockedProduct = findOwnedProduct(userId, productId, true);
+                List<ProductImage> existingImages = productImageRepository.findByProductIdOrderBySortOrderAsc(productId);
+                assertUploadAllowed(lockedProduct, existingImages.size());
 
-            return productImageMapper.toResponse(productImageRepository.saveAndFlush(image));
+                boolean shouldBePrimary = existingImages.isEmpty() || primary;
+                int nextSortOrder = existingImages.isEmpty()
+                        ? 0
+                        : existingImages.getLast().getSortOrder() + 1;
+
+                if (shouldBePrimary) {
+                    clearCurrentPrimary(productId);
+                }
+
+                ProductImage image = new ProductImage();
+                image.setProduct(lockedProduct);
+                image.setImageUrl(stored.imageUrl());
+                image.setStorageProvider(stored.storageProvider());
+                image.setStorageKey(stored.storageKey());
+                image.setPrimaryImage(shouldBePrimary);
+                image.setSortOrder(nextSortOrder);
+
+                return productImageMapper.toResponse(productImageRepository.saveAndFlush(image));
+            });
         } catch (RuntimeException ex) {
-            fileStorageService.deleteProductImageByUrl(imageUrl);
+            if (compensated.compareAndSet(false, true)) {
+                compensateStoredUpload(productId, stored);
+            }
             throw ex;
         }
     }
 
     @Override
-    @Transactional(readOnly = true)
     public List<ProductImageResponse> list(UUID userId, UUID productId) {
-        findOwnedProduct(userId, productId);
-        return productImageRepository.findByProductIdOrderBySortOrderAsc(productId).stream()
-                .map(productImageMapper::toResponse)
-                .toList();
+        return readTx.execute(status -> {
+            findOwnedProduct(userId, productId, false);
+            return productImageRepository.findByProductIdOrderBySortOrderAsc(productId).stream()
+                    .map(productImageMapper::toResponse)
+                    .toList();
+        });
     }
 
     @Override
-    @Transactional
     public ProductImageResponse setPrimary(UUID userId, UUID productId, UUID imageId) {
-        findOwnedProduct(userId, productId);
-        ProductImage image = productImageRepository.findByIdAndProductId(imageId, productId)
-                .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
+        return writeTx.execute(status -> {
+            findOwnedProduct(userId, productId, true);
+            ProductImage image = productImageRepository.findByIdAndProductId(imageId, productId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
 
-        if (image.isPrimaryImage()) {
-            return productImageMapper.toResponse(image);
-        }
+            if (image.isPrimaryImage()) {
+                return productImageMapper.toResponse(image);
+            }
 
-        clearCurrentPrimary(productId);
-        image.setPrimaryImage(true);
-        return productImageMapper.toResponse(productImageRepository.saveAndFlush(image));
+            clearCurrentPrimary(productId);
+            image.setPrimaryImage(true);
+            return productImageMapper.toResponse(productImageRepository.saveAndFlush(image));
+        });
     }
 
     @Override
-    @Transactional
     public void delete(UUID userId, UUID productId, UUID imageId) {
-        findOwnedProduct(userId, productId);
-        ProductImage image = productImageRepository.findByIdAndProductId(imageId, productId)
-                .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
+        CleanupTarget target = writeTx.execute(status -> {
+            findOwnedProduct(userId, productId, true);
+            ProductImage image = productImageRepository.findByIdAndProductId(imageId, productId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Product image not found"));
 
-        boolean wasPrimary = image.isPrimaryImage();
-        String imageUrl = image.getImageUrl();
+            boolean wasPrimary = image.isPrimaryImage();
+            CleanupTarget cleanupTarget = new CleanupTarget(
+                    image.getStorageProvider(), image.getStorageKey(), image.getImageUrl());
 
-        productImageRepository.delete(image);
-        productImageRepository.flush();
+            productImageRepository.delete(image);
+            productImageRepository.flush();
 
-        if (wasPrimary) {
-            List<ProductImage> remaining = productImageRepository.findByProductIdOrderBySortOrderAsc(productId);
-            if (!remaining.isEmpty()) {
-                ProductImage nextPrimary = remaining.getFirst();
-                nextPrimary.setPrimaryImage(true);
-                productImageRepository.saveAndFlush(nextPrimary);
+            if (wasPrimary) {
+                List<ProductImage> remaining = productImageRepository.findByProductIdOrderBySortOrderAsc(productId);
+                if (!remaining.isEmpty()) {
+                    ProductImage nextPrimary = remaining.getFirst();
+                    nextPrimary.setPrimaryImage(true);
+                    productImageRepository.saveAndFlush(nextPrimary);
+                }
             }
-        }
 
-        fileStorageService.deleteProductImageByUrl(imageUrl);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        if (cleanupTarget.markExecuted()) {
+                            executePostCommitDelete(productId, imageId, cleanupTarget);
+                        }
+                    }
+                });
+            }
+            return cleanupTarget;
+        });
+
+        // When no Spring transaction synchronization is active (for example plain unit tests), run immediately.
+        if (target != null && !TransactionSynchronizationManager.isSynchronizationActive() && target.markExecuted()) {
+            executePostCommitDelete(productId, imageId, target);
+        }
+    }
+
+    private void assertUploadAllowed(Product product, long currentImageCount) {
+        if (!product.isActive()) {
+            throw new InvalidStateException("Cannot upload images for a deleted product");
+        }
+        if (currentImageCount >= MAX_IMAGES_PER_PRODUCT) {
+            throw new BadRequestException("A product can have at most " + MAX_IMAGES_PER_PRODUCT + " images");
+        }
+    }
+
+    private void compensateStoredUpload(UUID productId, FileStorageService.StoredProductImage stored) {
+        try {
+            fileStorageService.deleteProductImage(
+                    stored.storageProvider(), stored.storageKey(), stored.imageUrl());
+        } catch (RuntimeException cleanupEx) {
+            log.error("Failed compensating image cleanup for productId={}, provider={}, storageKey={}",
+                    productId, stored.storageProvider(), stored.storageKey(), cleanupEx);
+        }
+    }
+
+    private void executePostCommitDelete(UUID productId, UUID imageId, CleanupTarget target) {
+        try {
+            fileStorageService.deleteProductImage(target.provider(), target.storageKey(), target.imageUrl());
+        } catch (RuntimeException cleanupEx) {
+            log.error("Post-commit image cleanup failed (DB deletion already committed) for productId={}, imageId={}, provider={}, storageKey={}",
+                    productId, imageId, target.provider(), target.storageKey(), cleanupEx);
+        }
     }
 
     private void clearCurrentPrimary(UUID productId) {
@@ -142,14 +262,47 @@ public class ProductImageServiceImpl implements ProductImageService {
                 });
     }
 
-    private Product findOwnedProduct(UUID userId, UUID productId) {
+    private Product findOwnedProduct(UUID userId, UUID productId, boolean lockForUpdate) {
         FarmerProfile farmer = farmerProfileRepository.findByUserId(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Farmer profile not found"));
-        Product product = productRepository.findWithDetailsById(productId)
+        Product product = (lockForUpdate
+                ? productRepository.findByIdForUpdate(productId)
+                : productRepository.findWithDetailsById(productId))
                 .orElseThrow(() -> new ResourceNotFoundException("Product not found"));
         if (!product.getFarmer().getId().equals(farmer.getId())) {
             throw new AccessDeniedException("You do not own this product");
         }
         return product;
+    }
+
+    private static TransactionOperations buildReadTemplate(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return TransactionOperations.withoutTransaction();
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setReadOnly(true);
+        return template;
+    }
+
+    private static TransactionOperations buildWriteTemplate(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return TransactionOperations.withoutTransaction();
+        }
+        return new TransactionTemplate(transactionManager);
+    }
+
+    private record CleanupTarget(
+            ImageStorageProvider provider,
+            String storageKey,
+            String imageUrl,
+            AtomicBoolean executed
+    ) {
+        private CleanupTarget(ImageStorageProvider provider, String storageKey, String imageUrl) {
+            this(provider, storageKey, imageUrl, new AtomicBoolean(false));
+        }
+
+        private boolean markExecuted() {
+            return executed.compareAndSet(false, true);
+        }
     }
 }

@@ -1,9 +1,12 @@
 package com.agriconnect.backend;
 
+import com.agriconnect.backend.config.CloudinaryProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 @SpringBootApplication
+@EnableConfigurationProperties(CloudinaryProperties.class)
 public class BackendApplication {
 
 	public static void main(String[] args) {

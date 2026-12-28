@@ -14,6 +14,7 @@ public class ProductImageMapper {
                 image.getImageUrl(),
                 image.isPrimaryImage(),
                 image.getSortOrder(),
-                image.getCreatedAt());
+                image.getCreatedAt(),
+                image.getStorageProvider());
     }
 }

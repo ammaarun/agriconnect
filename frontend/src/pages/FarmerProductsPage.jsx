@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import apiClient, { extractApiError, formatCurrency, resolveImageUrl } from '../api/client';
+import apiClient, { extractApiError, formatCurrency } from '../api/client';
+import FarmerProductImagesPanel from '../components/FarmerProductImagesPanel';
 import FormField from '../components/FormField';
 import StatusBadge from '../components/StatusBadge';
+import {
+  deleteProductImage,
+  fetchProductImages,
+  setPrimaryProductImage,
+  uploadProductImage,
+} from '../utils/farmerProductImages';
 
 const EMPTY_PRODUCT = {
   categoryId: '',
@@ -25,6 +32,7 @@ export default function FarmerProductsPage() {
   const [imagePanel, setImagePanel] = useState({ productId: null, images: [] });
   const [selectedFile, setSelectedFile] = useState(null);
   const [isPrimaryImage, setIsPrimaryImage] = useState(true);
+  const [updatingImageId, setUpdatingImageId] = useState(null);
 
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -136,8 +144,8 @@ export default function FarmerProductsPage() {
 
   const openImages = async (productId) => {
     try {
-      const { data } = await apiClient.get(`/farmer/products/${productId}/images`);
-      setImagePanel({ productId, images: data || [] });
+      const images = await fetchProductImages(productId);
+      setImagePanel({ productId, images });
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not load product images.').message);
     }
@@ -149,27 +157,42 @@ export default function FarmerProductsPage() {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      const formData = new FormData();
-      formData.append('file', selectedFile);
-      await apiClient.post(
-        `/farmer/products/${imagePanel.productId}/images?primary=${isPrimaryImage}`,
-        formData,
-        { headers: { 'Content-Type': 'multipart/form-data' } }
-      );
+      await uploadProductImage(imagePanel.productId, selectedFile, isPrimaryImage);
       setSelectedFile(null);
       setStatusMsg('Image uploaded.');
-      openImages(imagePanel.productId);
+      await openImages(imagePanel.productId);
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Image upload failed (only PNG/JPG/WEBP under 5MB allowed).').message);
     }
   };
 
-  const handleDeleteImage = async (productId, imageId) => {
+  const handleSetPrimaryImage = async (productId, imageId) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    setUpdatingImageId(imageId);
     try {
-      await apiClient.delete(`/farmer/products/${productId}/images/${imageId}`);
-      openImages(productId);
+      await setPrimaryProductImage(productId, imageId);
+      setStatusMsg('Primary product image updated.');
+      await openImages(productId);
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not update primary image.').message);
+    } finally {
+      setUpdatingImageId(null);
+    }
+  };
+
+  const handleDeleteImage = async (productId, imageId) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    setUpdatingImageId(imageId);
+    try {
+      await deleteProductImage(productId, imageId);
+      setStatusMsg('Image deleted.');
+      await openImages(productId);
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not delete image.').message);
+    } finally {
+      setUpdatingImageId(null);
     }
   };
 
@@ -359,40 +382,18 @@ export default function FarmerProductsPage() {
         </section>
       )}
 
-      {imagePanel.productId && (
-        <section className="card">
-          <div className="card-header">
-            <h2 style={{ margin: 0 }}>Product Images</h2>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setImagePanel({ productId: null, images: [] })}>
-              Close
-            </button>
-          </div>
-          <form onSubmit={handleUploadImage} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '1rem' }}>
-            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setSelectedFile(e.target.files?.[0] || null)} required />
-            <label style={{ fontSize: '0.88rem', fontWeight: 600 }}>
-              <input type="checkbox" checked={isPrimaryImage} onChange={(e) => setIsPrimaryImage(e.target.checked)} /> Set as primary image
-            </label>
-            <button type="submit" className="btn btn-primary btn-sm">Upload Image</button>
-          </form>
-          <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-            {imagePanel.images.map((img) => (
-              <div key={img.id} className="card" style={{ padding: '0.5rem', width: '160px' }}>
-                <img src={resolveImageUrl(img.imageUrl)} alt="Product" style={{ width: '100%', height: '100px', objectFit: 'cover' }} />
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.4rem' }}>
-                  {img.primary ? <span className="badge badge-green">Primary</span> : <span />}
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => handleDeleteImage(imagePanel.productId, img.id)}
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      <FarmerProductImagesPanel
+        productId={imagePanel.productId}
+        images={imagePanel.images}
+        isPrimaryImage={isPrimaryImage}
+        onPrimaryToggle={setIsPrimaryImage}
+        onFileChange={setSelectedFile}
+        onUpload={handleUploadImage}
+        onSetPrimary={handleSetPrimaryImage}
+        onDelete={handleDeleteImage}
+        onClose={() => setImagePanel({ productId: null, images: [] })}
+        updatingImageId={updatingImageId}
+      />
 
       <section className="card table-container">
         <h2 id="farmer-products-list">Product Inventory ({products.length})</h2>

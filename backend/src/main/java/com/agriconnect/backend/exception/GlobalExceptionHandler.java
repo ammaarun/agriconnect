@@ -149,6 +149,12 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.CONFLICT, "The request conflicts with existing data", request, Map.of());
     }
 
+    @ExceptionHandler(ExternalStorageException.class)
+    public ResponseEntity<ApiError> handleExternalStorage(ExternalStorageException ex,
+                                                          HttpServletRequest request) {
+        return build(HttpStatus.BAD_GATEWAY, ex.getMessage(), request, Map.of());
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiError> handleUnexpected(Exception ex, HttpServletRequest request) {
         log.error("Unexpected error on {}", request.getRequestURI(), ex);

@@ -47,6 +47,10 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
     Optional<Product> findWithDetailsById(UUID id);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM Product p JOIN FETCH p.farmer WHERE p.id = :id")
+    Optional<Product> findByIdForUpdate(@Param("id") UUID id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT p FROM Product p JOIN FETCH p.farmer f JOIN FETCH f.user JOIN FETCH p.category WHERE p.id IN :ids ORDER BY p.id ASC")
     List<Product> findAllByIdInForUpdate(@Param("ids") Collection<UUID> ids);
 

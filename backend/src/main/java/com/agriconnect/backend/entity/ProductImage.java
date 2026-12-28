@@ -1,7 +1,10 @@
 package com.agriconnect.backend.entity;
 
+import com.agriconnect.backend.enums.ImageStorageProvider;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
@@ -17,6 +20,13 @@ public class ProductImage extends BaseEntity {
 
     @Column(name = "image_url", nullable = false, length = 500)
     private String imageUrl;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "storage_provider", nullable = false, length = 32)
+    private ImageStorageProvider storageProvider = ImageStorageProvider.LOCAL;
+
+    @Column(name = "storage_key", length = 255)
+    private String storageKey;
 
     @Column(name = "is_primary", nullable = false)
     private boolean primaryImage = false;
@@ -38,6 +48,22 @@ public class ProductImage extends BaseEntity {
 
     public void setImageUrl(String imageUrl) {
         this.imageUrl = imageUrl;
+    }
+
+    public ImageStorageProvider getStorageProvider() {
+        return storageProvider;
+    }
+
+    public void setStorageProvider(ImageStorageProvider storageProvider) {
+        this.storageProvider = storageProvider != null ? storageProvider : ImageStorageProvider.LOCAL;
+    }
+
+    public String getStorageKey() {
+        return storageKey;
+    }
+
+    public void setStorageKey(String storageKey) {
+        this.storageKey = storageKey;
     }
 
     public boolean isPrimaryImage() {

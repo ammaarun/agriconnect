@@ -132,13 +132,13 @@ export default function CheckoutPage() {
 
   if (createdOrder && razorpayOrder) {
     return (
-      <div className="card" style={{ maxWidth: '640px', marginInline: 'auto' }}>
+      <div className="card checkout-razorpay-card">
         <h1>Complete Online Payment</h1>
         <p>
           Order <strong>{createdOrder.orderNumber}</strong> &middot; Amount:{' '}
           <strong>{formatCurrency(razorpayOrder.amount)}</strong>
         </p>
-        <p style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)' }}>
+        <p className="checkout-razorpay-order-id">
           Razorpay Order ID: <code>{razorpayOrder.razorpayOrderId}</code>
         </p>
         {statusMsg && <div className="alert alert-success">{statusMsg}</div>}
@@ -159,7 +159,7 @@ export default function CheckoutPage() {
             onChange={(e) => setVerifyForm((prev) => ({ ...prev, razorpaySignature: e.target.value }))}
             required
           />
-          <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <div className="checkout-razorpay-actions">
             <button type="submit" className="btn btn-primary">
               Verify &amp; Confirm Payment
             </button>
@@ -173,7 +173,7 @@ export default function CheckoutPage() {
   }
 
   return (
-    <div className="form-stack" style={{ gap: '1.5rem' }}>
+    <div className="form-stack checkout-page">
       <h1>Checkout</h1>
 
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
@@ -185,10 +185,10 @@ export default function CheckoutPage() {
           <Link to="/" className="btn btn-primary">Browse Marketplace</Link>
         </div>
       ) : (
-        <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 1.4fr) minmax(280px, 1fr)' }}>
-          <div className="form-stack">
-            <section className="card">
-              <div className="card-header">
+        <div className="checkout-layout">
+          <div className="form-stack checkout-main">
+            <section className="card checkout-section-card">
+              <div className="card-header checkout-section-header">
                 <h2 style={{ margin: 0 }}>1. Delivery Address</h2>
                 <button
                   type="button"
@@ -200,21 +200,11 @@ export default function CheckoutPage() {
               </div>
 
               {addresses.length > 0 && (
-                <div className="form-stack" style={{ gap: '0.6rem' }}>
+                <div className="form-stack checkout-address-list">
                   {addresses.map((addr) => (
                     <label
                       key={addr.id}
-                      style={{
-                        display: 'flex',
-                        gap: '0.75rem',
-                        padding: '0.75rem',
-                        borderRadius: 'var(--radius-sm)',
-                        border:
-                          selectedAddressId === addr.id
-                            ? '2px solid var(--color-green-700)'
-                            : '1px solid var(--color-border)',
-                        cursor: 'pointer',
-                      }}
+                      className={`checkout-address-option ${selectedAddressId === addr.id ? 'selected' : ''}`}
                     >
                       <input
                         type="radio"
@@ -222,9 +212,12 @@ export default function CheckoutPage() {
                         checked={selectedAddressId === addr.id}
                         onChange={() => setSelectedAddressId(addr.id)}
                       />
-                      <div>
-                        <strong>{addr.label || 'Address'} — {addr.recipientName}</strong> ({addr.phone})
-                        <div style={{ fontSize: '0.88rem', color: 'var(--color-text-muted)' }}>
+                      <div className="checkout-address-details">
+                        <div className="checkout-address-title">
+                          <strong>{addr.label || 'Address'} — {addr.recipientName}</strong>{' '}
+                          <span className="checkout-address-phone">({addr.phone})</span>
+                        </div>
+                        <div className="checkout-address-lines">
                           {addr.addressLine1}
                           {addr.addressLine2 ? `, ${addr.addressLine2}` : ''}, {addr.city}, {addr.state} - {addr.pincode}
                         </div>
@@ -238,7 +231,7 @@ export default function CheckoutPage() {
               )}
 
               {showNewAddressForm && (
-                <form onSubmit={handleSaveAddress} className="form-stack" style={{ marginTop: '1rem' }} noValidate>
+                <form onSubmit={handleSaveAddress} className="form-stack checkout-address-form" noValidate>
                   <div className="grid-2">
                     <FormField
                       label="Address Label"
@@ -330,17 +323,17 @@ export default function CheckoutPage() {
                     />
                   </div>
 
-                  <button type="submit" className="btn btn-primary" style={{ alignSelf: 'flex-start' }}>
+                  <button type="submit" className="btn btn-primary checkout-save-address-btn">
                     Save Delivery Address
                   </button>
                 </form>
               )}
             </section>
 
-            <section className="card">
+            <section className="card checkout-section-card">
               <h2>2. Payment Method</h2>
-              <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600 }}>
+              <div className="checkout-payment-options">
+                <label className="checkout-payment-option">
                   <input
                     type="radio"
                     name="paymentMethod"
@@ -348,9 +341,9 @@ export default function CheckoutPage() {
                     checked={paymentMethod === 'COD'}
                     onChange={() => setPaymentMethod('COD')}
                   />
-                  Cash on Delivery (COD)
+                  <span>Cash on Delivery (COD)</span>
                 </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600 }}>
+                <label className="checkout-payment-option">
                   <input
                     type="radio"
                     name="paymentMethod"
@@ -358,55 +351,56 @@ export default function CheckoutPage() {
                     checked={paymentMethod === 'ONLINE'}
                     onChange={() => setPaymentMethod('ONLINE')}
                   />
-                  Online Payment (Razorpay)
+                  <span>Online Payment (Razorpay)</span>
                 </label>
               </div>
             </section>
           </div>
 
-          <aside className="card" style={{ alignSelf: 'start' }}>
+          <aside className="card checkout-summary-card">
             <h2>Order Summary</h2>
             {!preview ? (
-              <p style={{ color: 'var(--color-text-muted)' }}>
+              <p className="checkout-summary-empty">
                 Select a serviceable delivery address to view per-farm shipments and delivery fees.
               </p>
             ) : (
               <div className="form-stack">
                 {preview.farmerShipments?.map((group) => (
-                  <div
-                    key={group.farmerId}
-                    style={{ paddingBottom: '0.75rem', borderBottom: '1px solid var(--color-border)' }}
-                  >
-                    <strong>Shipment: {group.farmName}</strong>
-                    <ul style={{ margin: '0.35rem 0', paddingLeft: '1.1rem', fontSize: '0.88rem' }}>
+                  <div key={group.farmerId} className="checkout-shipment">
+                    <strong className="checkout-shipment-farm">Shipment: {group.farmName}</strong>
+                    <ul className="checkout-shipment-items">
                       {group.items.map((item) => (
-                        <li key={item.productId}>
-                          {item.productName} &times; {item.quantity} {item.unit} — {formatCurrency(item.lineTotal)}
+                        <li key={item.productId} className="checkout-shipment-item">
+                          <span className="checkout-item-name">
+                            {item.productName} &times; {item.quantity} {item.unit}
+                          </span>
+                          <span className="checkout-item-price">{formatCurrency(item.lineTotal)}</span>
                         </li>
                       ))}
                     </ul>
-                    <div style={{ fontSize: '0.84rem', color: 'var(--color-text-muted)' }}>
-                      Delivery charge: {formatCurrency(group.deliveryCharge)}
+                    <div className="checkout-shipment-delivery">
+                      <span>Delivery charge</span>
+                      <span>{formatCurrency(group.deliveryCharge)}</span>
                     </div>
                   </div>
                 ))}
 
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div className="checkout-summary-row">
                   <span>Items Subtotal</span>
                   <span>{formatCurrency(preview.subtotal)}</span>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div className="checkout-summary-row">
                   <span>Total Delivery</span>
                   <span>{formatCurrency(preview.deliveryCharge)}</span>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '1.15rem', fontWeight: 800 }}>
+                <div className="checkout-summary-row checkout-summary-total">
                   <span>Payable Total</span>
                   <span>{formatCurrency(preview.totalAmount)}</span>
                 </div>
 
                 <button
                   type="button"
-                  className="btn btn-accent"
+                  className="btn btn-accent checkout-place-order-btn"
                   disabled={placingOrder}
                   onClick={handlePlaceOrder}
                 >

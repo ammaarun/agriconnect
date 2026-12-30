@@ -18,6 +18,7 @@ import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.UserRepository;
 import com.agriconnect.backend.service.CartService;
 import com.agriconnect.backend.util.ProductPolicy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,6 +36,7 @@ public class CartServiceImpl implements CartService {
     private final ProductImageRepository productImageRepository;
     private final UserRepository userRepository;
     private final CartMapper cartMapper;
+    private final ProductActivitySupport activitySupport;
 
     public CartServiceImpl(CartRepository cartRepository,
                            CartItemRepository cartItemRepository,
@@ -42,12 +44,25 @@ public class CartServiceImpl implements CartService {
                            ProductImageRepository productImageRepository,
                            UserRepository userRepository,
                            CartMapper cartMapper) {
+        this(cartRepository, cartItemRepository, productRepository, productImageRepository,
+                userRepository, cartMapper, null);
+    }
+
+    @Autowired
+    public CartServiceImpl(CartRepository cartRepository,
+                           CartItemRepository cartItemRepository,
+                           ProductRepository productRepository,
+                           ProductImageRepository productImageRepository,
+                           UserRepository userRepository,
+                           CartMapper cartMapper,
+                           ProductActivitySupport activitySupport) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
         this.productRepository = productRepository;
         this.productImageRepository = productImageRepository;
         this.userRepository = userRepository;
         this.cartMapper = cartMapper;
+        this.activitySupport = activitySupport;
     }
 
     @Override
@@ -79,6 +94,7 @@ public class CartServiceImpl implements CartService {
         }
         item.setQuantity(newQuantity);
         cartItemRepository.saveAndFlush(item);
+        invalidatePopularityCache();
 
         return buildCartResponse(cart);
     }
@@ -111,6 +127,7 @@ public class CartServiceImpl implements CartService {
 
         cartItemRepository.delete(item);
         cartItemRepository.flush();
+        invalidatePopularityCache();
 
         return buildCartResponse(cart);
     }
@@ -121,7 +138,14 @@ public class CartServiceImpl implements CartService {
         Cart cart = getOrCreateCart(userId);
         cartItemRepository.deleteByCartId(cart.getId());
         cartItemRepository.flush();
+        invalidatePopularityCache();
         return buildCartResponse(cart);
+    }
+
+    private void invalidatePopularityCache() {
+        if (activitySupport != null) {
+            activitySupport.invalidatePopularityCache();
+        }
     }
 
     private Cart getOrCreateCart(UUID userId) {

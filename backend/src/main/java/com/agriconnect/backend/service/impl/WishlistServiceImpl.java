@@ -17,6 +17,7 @@ import com.agriconnect.backend.repository.WishlistItemRepository;
 import com.agriconnect.backend.repository.WishlistRepository;
 import com.agriconnect.backend.service.WishlistService;
 import com.agriconnect.backend.util.ProductPolicy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -33,6 +34,7 @@ public class WishlistServiceImpl implements WishlistService {
     private final ProductImageRepository productImageRepository;
     private final UserRepository userRepository;
     private final WishlistMapper wishlistMapper;
+    private final ProductActivitySupport activitySupport;
 
     public WishlistServiceImpl(WishlistRepository wishlistRepository,
                                WishlistItemRepository wishlistItemRepository,
@@ -40,12 +42,25 @@ public class WishlistServiceImpl implements WishlistService {
                                ProductImageRepository productImageRepository,
                                UserRepository userRepository,
                                WishlistMapper wishlistMapper) {
+        this(wishlistRepository, wishlistItemRepository, productRepository, productImageRepository,
+                userRepository, wishlistMapper, null);
+    }
+
+    @Autowired
+    public WishlistServiceImpl(WishlistRepository wishlistRepository,
+                               WishlistItemRepository wishlistItemRepository,
+                               ProductRepository productRepository,
+                               ProductImageRepository productImageRepository,
+                               UserRepository userRepository,
+                               WishlistMapper wishlistMapper,
+                               ProductActivitySupport activitySupport) {
         this.wishlistRepository = wishlistRepository;
         this.wishlistItemRepository = wishlistItemRepository;
         this.productRepository = productRepository;
         this.productImageRepository = productImageRepository;
         this.userRepository = userRepository;
         this.wishlistMapper = wishlistMapper;
+        this.activitySupport = activitySupport;
     }
 
     @Override
@@ -73,6 +88,7 @@ public class WishlistServiceImpl implements WishlistService {
         item.setWishlist(wishlist);
         item.setProduct(product);
         wishlistItemRepository.saveAndFlush(item);
+        if (activitySupport != null) activitySupport.invalidatePopularityCache();
 
         return buildWishlistResponse(wishlist);
     }
@@ -86,6 +102,7 @@ public class WishlistServiceImpl implements WishlistService {
 
         wishlistItemRepository.delete(item);
         wishlistItemRepository.flush();
+        if (activitySupport != null) activitySupport.invalidatePopularityCache();
 
         return buildWishlistResponse(wishlist);
     }

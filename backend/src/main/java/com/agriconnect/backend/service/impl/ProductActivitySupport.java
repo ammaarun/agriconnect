@@ -4,36 +4,107 @@ import com.agriconnect.backend.entity.Product;
 import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.ProductSpecifications;
 import com.agriconnect.backend.util.ProductSearchSupport;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Shared read-only helper for privacy-gated popularity signals and bounded fuzzy candidate search.
+ * Shared read-only helper for privacy-gated popularity signals (with bounded short-TTL caching)
+ * and bounded fuzzy candidate search.
  */
 @Component
 public class ProductActivitySupport {
 
     public static final int MAX_FUZZY_CANDIDATES = 150;
 
+    private record CachedPopularity(Map<UUID, PrivacySafePopularity> data, Instant expiresAt) {
+    }
+
     private final ProductRepository productRepository;
     private final long minDistinctConsumers;
+    private final long popularityCacheSeconds;
+    private final Clock clock;
+    private final AtomicReference<CachedPopularity> popularityCache = new AtomicReference<>();
+    private final Object cacheRefreshLock = new Object();
 
     public ProductActivitySupport(
             ProductRepository productRepository,
-            @Value("${app.meko.privacy.min-distinct-consumers:3}") long minDistinctConsumers) {
+            long minDistinctConsumers) {
+        this(productRepository, minDistinctConsumers, 30L, Clock.systemUTC());
+    }
+
+    @Autowired
+    public ProductActivitySupport(
+            ProductRepository productRepository,
+            @Value("${app.meko.privacy.min-distinct-consumers:3}") long minDistinctConsumers,
+            @Value("${app.intelligence.popularity-cache-seconds:30}") long popularityCacheSeconds) {
+        this(productRepository, minDistinctConsumers, popularityCacheSeconds, Clock.systemUTC());
+    }
+
+    public ProductActivitySupport(
+            ProductRepository productRepository,
+            long minDistinctConsumers,
+            long popularityCacheSeconds,
+            Clock clock) {
         this.productRepository = productRepository;
         this.minDistinctConsumers = Math.max(2L, minDistinctConsumers);
+        this.popularityCacheSeconds = Math.max(0L, popularityCacheSeconds);
+        this.clock = clock != null ? clock : Clock.systemUTC();
     }
 
     public Map<UUID, PrivacySafePopularity> loadPrivacySafePopularity() {
+        boolean readWriteTransaction = TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+        if (popularityCacheSeconds <= 0 || readWriteTransaction) {
+            return queryAndSummarizePopularity();
+        }
+
+        Instant now = Instant.now(clock);
+        CachedPopularity current = popularityCache.get();
+        if (current != null && current.expiresAt().isAfter(now)) {
+            return current.data();
+        }
+
+        synchronized (cacheRefreshLock) {
+            now = Instant.now(clock);
+            current = popularityCache.get();
+            if (current != null && current.expiresAt().isAfter(now)) {
+                return current.data();
+            }
+            Map<UUID, PrivacySafePopularity> fresh = queryAndSummarizePopularity();
+            popularityCache.set(new CachedPopularity(fresh, now.plusSeconds(popularityCacheSeconds)));
+            return fresh;
+        }
+    }
+
+    public void invalidatePopularityCache() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()
+                && TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    popularityCache.set(null);
+                }
+            });
+        } else {
+            popularityCache.set(null);
+        }
+    }
+
+    private Map<UUID, PrivacySafePopularity> queryAndSummarizePopularity() {
         List<ProductRepository.ProductActivityRow> rows = productRepository.summarizePublicProductActivity();
         Map<UUID, PrivacySafePopularity> map = new HashMap<>(rows.size());
         for (ProductRepository.ProductActivityRow row : rows) {
@@ -45,7 +116,7 @@ public class ProductActivitySupport {
                     ratingQualified,
                     ratingQualified ? row.getAvgRating() : 0.0));
         }
-        return map;
+        return Map.copyOf(map);
     }
 
     public List<ScoredProduct> findBoundedFuzzyMatches(

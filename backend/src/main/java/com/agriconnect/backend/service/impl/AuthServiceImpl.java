@@ -1,5 +1,7 @@
 package com.agriconnect.backend.service.impl;
 
+import com.agriconnect.backend.dto.ChangePasswordRequest;
+import com.agriconnect.backend.dto.ChangePasswordResponse;
 import com.agriconnect.backend.dto.LoginRequest;
 import com.agriconnect.backend.dto.LoginResponse;
 import com.agriconnect.backend.dto.RegisterConsumerRequest;
@@ -11,8 +13,10 @@ import com.agriconnect.backend.entity.User;
 import com.agriconnect.backend.enums.AccountStatus;
 import com.agriconnect.backend.enums.Role;
 import com.agriconnect.backend.exception.AccountBlockedException;
+import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.DuplicateResourceException;
 import com.agriconnect.backend.exception.InvalidCredentialsException;
+import com.agriconnect.backend.exception.ResourceNotFoundException;
 import com.agriconnect.backend.repository.ConsumerProfileRepository;
 import com.agriconnect.backend.repository.FarmerProfileRepository;
 import com.agriconnect.backend.repository.UserRepository;
@@ -23,6 +27,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Locale;
+import java.util.UUID;
 
 @Service
 public class AuthServiceImpl implements AuthService {
@@ -112,6 +117,33 @@ public class AuthServiceImpl implements AuthService {
 
         return new LoginResponse(token, "Bearer", tokenService.getExpirationSeconds(),
                 user.getId(), user.getEmail(), user.getFullName(), user.getRole());
+    }
+
+    @Override
+    @Transactional
+    public ChangePasswordResponse changePassword(UUID userId, ChangePasswordRequest request) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User account not found"));
+
+        if (user.getStatus() == AccountStatus.BLOCKED) {
+            throw new AccountBlockedException("This account has been blocked. Please contact support.");
+        }
+
+        if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+            throw new BadRequestException("Current password is incorrect");
+        }
+
+        if (request.newPassword().equals(request.currentPassword())
+                || passwordEncoder.matches(request.newPassword(), user.getPasswordHash())) {
+            throw new BadRequestException("New password must be different from current password");
+        }
+
+        user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
+        userRepository.saveAndFlush(user);
+
+        return new ChangePasswordResponse(
+                "Password updated successfully. Please sign in again on other devices; existing stateless tokens expire within 60 minutes.",
+                true);
     }
 
     private User createUser(String fullName, String email, String rawPassword,

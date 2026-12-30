@@ -61,5 +61,13 @@ class InMemoryUserRateLimiterTest {
         // Window expiry resets counter cleanly
         clock.advanceSeconds(61);
         assertDoesNotThrow(() -> limiter.checkAllowed(farmerA, "ai"));
+
+        // String-key throttling & expiration
+        assertDoesNotThrow(() -> limiter.checkAllowed("127.0.0.1", "auth-login", 2, 10));
+        assertDoesNotThrow(() -> limiter.checkAllowed("127.0.0.1", "auth-login", 2, 10));
+        assertThrows(RateLimitExceededException.class,
+                () -> limiter.checkAllowed("127.0.0.1", "auth-login", 2, 10));
+        clock.advanceSeconds(11);
+        assertDoesNotThrow(() -> limiter.checkAllowed("127.0.0.1", "auth-login", 2, 10));
     }
 }

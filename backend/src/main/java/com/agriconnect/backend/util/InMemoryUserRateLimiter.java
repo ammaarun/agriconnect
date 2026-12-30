@@ -7,19 +7,24 @@ import org.springframework.stereotype.Component;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
- * Lightweight bounded per-user fixed-window rate limiter for AI/intelligence endpoints.
+ * Lightweight bounded fixed-window rate limiter supporting both authenticated user UUIDs
+ * and sanitized client keys/IPs across AI, authentication, and media upload endpoints.
  */
 @Component
 public class InMemoryUserRateLimiter {
 
-    private static final int MAX_TRACKED_KEYS = 2_000;
+    private static final int MAX_TRACKED_KEYS = 4_000;
+    private static final int MAX_KEY_LENGTH = 96;
+    private static final Pattern SAFE_KEY_PATTERN = Pattern.compile("[^a-zA-Z0-9.:_-]");
 
-    private record WindowCounter(Instant windowStart, AtomicInteger count) {
+    private record WindowCounter(Instant expiresAt, AtomicInteger count) {
     }
 
     private final ConcurrentHashMap<String, WindowCounter> counters = new ConcurrentHashMap<>();
@@ -44,24 +49,47 @@ public class InMemoryUserRateLimiter {
         if (userId == null) {
             return;
         }
+        checkAllowed(userId.toString(), scope, maxRequestsPerWindow, windowSeconds);
+    }
+
+    public void checkAllowed(UUID userId, String scope, int limit, long windowSecs) {
+        if (userId == null) {
+            return;
+        }
+        checkAllowed(userId.toString(), scope, limit, windowSecs);
+    }
+
+    public void checkAllowed(String rawKey, String scope, int limit, long windowSecs) {
+        int safeLimit = Math.max(1, limit);
+        long safeWindow = Math.max(1L, windowSecs);
+        String normalizedScope = sanitizeSegment(scope, "default");
+        String normalizedSubject = sanitizeSegment(rawKey, "anonymous");
+        String key = normalizedScope + ":" + normalizedSubject;
+
         Instant now = Instant.now(clock);
-        if (counters.size() > MAX_TRACKED_KEYS) {
+        if (counters.size() >= MAX_TRACKED_KEYS && !counters.containsKey(key)) {
             pruneExpired(now);
+            if (counters.size() >= MAX_TRACKED_KEYS) {
+                key = normalizedScope + ":_overflow";
+            }
         }
 
-        String key = scope + ":" + userId;
         WindowCounter updated = counters.compute(key, (k, existing) -> {
-            if (existing == null || !existing.windowStart().plusSeconds(windowSeconds).isAfter(now)) {
-                return new WindowCounter(now, new AtomicInteger(1));
+            if (existing == null || !existing.expiresAt().isAfter(now)) {
+                return new WindowCounter(now.plusSeconds(safeWindow), new AtomicInteger(1));
             }
             existing.count().incrementAndGet();
             return existing;
         });
 
-        if (updated.count().get() > maxRequestsPerWindow) {
+        if (updated.count().get() > safeLimit) {
             throw new RateLimitExceededException(
-                    "Too many intelligence requests. Please wait a moment before trying again.");
+                    "Too many requests. Please wait a moment before trying again.");
         }
+    }
+
+    public int trackedEntryCount() {
+        return counters.size();
     }
 
     public void clearAll() {
@@ -69,7 +97,17 @@ public class InMemoryUserRateLimiter {
     }
 
     private void pruneExpired(Instant now) {
-        counters.entrySet().removeIf(entry ->
-                !entry.getValue().windowStart().plusSeconds(windowSeconds).isAfter(now));
+        counters.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
+    }
+
+    private String sanitizeSegment(String value, String fallback) {
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        String cleaned = SAFE_KEY_PATTERN.matcher(value.trim().toLowerCase(Locale.ROOT)).replaceAll("_");
+        if (cleaned.isEmpty()) {
+            return fallback;
+        }
+        return cleaned.length() > MAX_KEY_LENGTH ? cleaned.substring(0, MAX_KEY_LENGTH) : cleaned;
     }
 }

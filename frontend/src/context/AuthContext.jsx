@@ -1,5 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import apiClient, { TOKEN_STORAGE_KEY, USER_STORAGE_KEY } from '../api/client';
+import apiClient, {
+  isJwtExpired,
+  TOKEN_STORAGE_KEY,
+  USER_STORAGE_KEY,
+} from '../api/client';
 
 const AuthContext = createContext(null);
 
@@ -24,7 +28,10 @@ export function AuthProvider({ children }) {
 
   const verifySession = useCallback(async () => {
     const token = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (!token) {
+    if (!token || isJwtExpired(token)) {
+      if (token) {
+        clearAuth();
+      }
       setLoading(false);
       return;
     }

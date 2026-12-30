@@ -2,6 +2,9 @@ package com.agriconnect.backend.controller;
 
 import com.agriconnect.backend.dto.ProductImageResponse;
 import com.agriconnect.backend.service.ProductImageService;
+import com.agriconnect.backend.util.InMemoryUserRateLimiter;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -27,9 +30,24 @@ import java.util.UUID;
 public class FarmerProductImageController {
 
     private final ProductImageService productImageService;
+    private final InMemoryUserRateLimiter rateLimiter;
+    private final int imageUploadLimitPerWindow;
+    private final long windowSeconds;
 
     public FarmerProductImageController(ProductImageService productImageService) {
+        this(productImageService, null, 20, 60L);
+    }
+
+    @Autowired
+    public FarmerProductImageController(
+            ProductImageService productImageService,
+            InMemoryUserRateLimiter rateLimiter,
+            @Value("${app.security.rate-limit.image-upload-per-minute:20}") int imageUploadLimitPerWindow,
+            @Value("${app.security.rate-limit.window-seconds:60}") long windowSeconds) {
         this.productImageService = productImageService;
+        this.rateLimiter = rateLimiter;
+        this.imageUploadLimitPerWindow = Math.max(1, imageUploadLimitPerWindow);
+        this.windowSeconds = Math.max(1L, windowSeconds);
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -38,8 +56,11 @@ public class FarmerProductImageController {
             @PathVariable UUID productId,
             @RequestParam("file") MultipartFile file,
             @RequestParam(defaultValue = "false") boolean primary) {
-        ProductImageResponse response = productImageService.upload(
-                UUID.fromString(jwt.getSubject()), productId, file, primary);
+        UUID userId = UUID.fromString(jwt.getSubject());
+        if (rateLimiter != null) {
+            rateLimiter.checkAllowed(userId, "farmer-image-upload", imageUploadLimitPerWindow, windowSeconds);
+        }
+        ProductImageResponse response = productImageService.upload(userId, productId, file, primary);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
@@ -55,8 +76,11 @@ public class FarmerProductImageController {
             @PathVariable UUID productId,
             @PathVariable UUID imageId,
             @RequestParam("file") MultipartFile file) {
-        return productImageService.replace(
-                UUID.fromString(jwt.getSubject()), productId, imageId, file);
+        UUID userId = UUID.fromString(jwt.getSubject());
+        if (rateLimiter != null) {
+            rateLimiter.checkAllowed(userId, "farmer-image-upload", imageUploadLimitPerWindow, windowSeconds);
+        }
+        return productImageService.replace(userId, productId, imageId, file);
     }
 
     @PatchMapping("/{imageId}/primary")

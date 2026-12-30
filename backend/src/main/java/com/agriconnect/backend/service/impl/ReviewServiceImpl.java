@@ -17,6 +17,7 @@ import com.agriconnect.backend.repository.ProductRepository;
 import com.agriconnect.backend.repository.ReviewRepository;
 import com.agriconnect.backend.service.ReviewService;
 import com.agriconnect.backend.util.PaginationUtil;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -33,15 +34,26 @@ public class ReviewServiceImpl implements ReviewService {
     private final OrderItemRepository orderItemRepository;
     private final ProductRepository productRepository;
     private final ReviewMapper reviewMapper;
+    private final ProductActivitySupport activitySupport;
 
     public ReviewServiceImpl(ReviewRepository reviewRepository,
                              OrderItemRepository orderItemRepository,
                              ProductRepository productRepository,
                              ReviewMapper reviewMapper) {
+        this(reviewRepository, orderItemRepository, productRepository, reviewMapper, null);
+    }
+
+    @Autowired
+    public ReviewServiceImpl(ReviewRepository reviewRepository,
+                             OrderItemRepository orderItemRepository,
+                             ProductRepository productRepository,
+                             ReviewMapper reviewMapper,
+                             ProductActivitySupport activitySupport) {
         this.reviewRepository = reviewRepository;
         this.orderItemRepository = orderItemRepository;
         this.productRepository = productRepository;
         this.reviewMapper = reviewMapper;
+        this.activitySupport = activitySupport;
     }
 
     @Override
@@ -70,7 +82,11 @@ public class ReviewServiceImpl implements ReviewService {
                 : null);
         review.setStatus(ReviewStatus.VISIBLE);
 
-        return reviewMapper.toResponse(reviewRepository.saveAndFlush(review));
+        ReviewResponse saved = reviewMapper.toResponse(reviewRepository.saveAndFlush(review));
+        if (activitySupport != null) {
+            activitySupport.invalidatePopularityCache();
+        }
+        return saved;
     }
 
     @Override
@@ -112,6 +128,10 @@ public class ReviewServiceImpl implements ReviewService {
         Review review = reviewRepository.findWithDetailsById(reviewId)
                 .orElseThrow(() -> new ResourceNotFoundException("Review not found"));
         review.setStatus(status);
-        return reviewMapper.toResponse(reviewRepository.saveAndFlush(review));
+        ReviewResponse saved = reviewMapper.toResponse(reviewRepository.saveAndFlush(review));
+        if (activitySupport != null) {
+            activitySupport.invalidatePopularityCache();
+        }
+        return saved;
     }
 }

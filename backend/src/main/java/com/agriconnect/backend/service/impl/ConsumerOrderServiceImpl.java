@@ -49,6 +49,7 @@ import com.agriconnect.backend.service.PaymentService;
 import com.agriconnect.backend.service.StockRestorationService;
 import com.agriconnect.backend.util.PaginationUtil;
 import com.agriconnect.backend.util.ProductPolicy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -99,6 +100,7 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
     private final PaymentService paymentService;
     private final NotificationService notificationService;
     private final OrderMapper orderMapper;
+    private final ProductActivitySupport activitySupport;
 
     public ConsumerOrderServiceImpl(OrderRepository orderRepository,
                                     FarmerOrderRepository farmerOrderRepository,
@@ -115,6 +117,29 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
                                     PaymentService paymentService,
                                     NotificationService notificationService,
                                     OrderMapper orderMapper) {
+        this(orderRepository, farmerOrderRepository, statusHistoryRepository, addressRepository,
+                cartRepository, cartItemRepository, productRepository, inventoryTransactionRepository,
+                paymentRepository, refundRepository, deliveryPricingService, stockRestorationService,
+                paymentService, notificationService, orderMapper, null);
+    }
+
+    @Autowired
+    public ConsumerOrderServiceImpl(OrderRepository orderRepository,
+                                    FarmerOrderRepository farmerOrderRepository,
+                                    FarmerOrderStatusHistoryRepository statusHistoryRepository,
+                                    AddressRepository addressRepository,
+                                    CartRepository cartRepository,
+                                    CartItemRepository cartItemRepository,
+                                    ProductRepository productRepository,
+                                    InventoryTransactionRepository inventoryTransactionRepository,
+                                    PaymentRepository paymentRepository,
+                                    RefundRepository refundRepository,
+                                    DeliveryPricingService deliveryPricingService,
+                                    StockRestorationService stockRestorationService,
+                                    PaymentService paymentService,
+                                    NotificationService notificationService,
+                                    OrderMapper orderMapper,
+                                    ProductActivitySupport activitySupport) {
         this.orderRepository = orderRepository;
         this.farmerOrderRepository = farmerOrderRepository;
         this.statusHistoryRepository = statusHistoryRepository;
@@ -130,6 +155,7 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
         this.paymentService = paymentService;
         this.notificationService = notificationService;
         this.orderMapper = orderMapper;
+        this.activitySupport = activitySupport;
     }
 
     @Override
@@ -280,6 +306,9 @@ public class ConsumerOrderServiceImpl implements ConsumerOrderService {
 
         cartItemRepository.deleteByCartId(cart.getId());
         cartItemRepository.flush();
+        if (activitySupport != null) {
+            activitySupport.invalidatePopularityCache();
+        }
 
         return new PlaceOrderResult(loadFullOrderResponse(savedOrder), true);
     }

@@ -1552,3 +1552,258 @@
     padding: 1rem;
   }
 }
+
+/* ===== Farmer Intelligence Dashboard ===== */
+.intelligence-section {
+  gap: 1.15rem;
+}
+
+.intelligence-subtitle {
+  margin: 0.25rem 0 0;
+  color: var(--color-text-muted);
+  font-size: 0.92rem;
+}
+
+.intelligence-kpi-grid > *,
+.intelligence-split-grid > * {
+  min-inline-size: 0;
+}
+
+.intelligence-kpi-meta {
+  display: block;
+  margin-top: 0.25rem;
+  color: var(--color-text-muted);
+  overflow-wrap: break-word;
+}
+
+.intelligence-empty-state {
+  margin: 0;
+  color: var(--color-text-muted);
+}
+
+.intelligence-trend-bars {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  align-items: end;
+  gap: 0.3rem;
+  padding: 0.75rem 0.5rem 0.35rem;
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  min-block-size: 112px;
+}
+
+.intelligence-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  min-inline-size: 0;
+}
+
+.intelligence-bar-track {
+  width: 100%;
+  max-width: 18px;
+  height: 70px;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(28, 25, 23, 0.06);
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
+}
+
+.intelligence-bar-fill {
+  width: 100%;
+  background: linear-gradient(180deg, var(--color-green-700), var(--color-green-800));
+  border-radius: 4px 4px 0 0;
+}
+
+.intelligence-bar-label {
+  font-size: 0.68rem;
+  color: var(--color-text-muted);
+  line-height: 1;
+}
+
+@media (max-width: 959px) {
+  .intelligence-split-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .intelligence-trend-bars {
+    gap: 0.18rem;
+    padding-inline: 0.35rem;
+  }
+
+  .intelligence-bar-label {
+    font-size: 0.6rem;
+  }
+}
+
+/* ===== Smart Inventory Assistant ===== */
+.inventory-window-control {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.inventory-window-label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.inventory-window-select {
+  width: auto;
+  min-block-size: 40px;
+}
+
+.inventory-alerts-box {
+  padding: 0.9rem 1rem;
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.inventory-subheader {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.inventory-alert-list {
+  list-style: none;
+  margin: 0.65rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.inventory-alert-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.inventory-alert-msg {
+  flex: 1 1 220px;
+  min-inline-size: 0;
+  font-size: 0.9rem;
+  overflow-wrap: break-word;
+}
+
+.inventory-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inventory-subnote {
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+  margin-top: 0.15rem;
+  overflow-wrap: break-word;
+}
+
+/* ===== Sales & Business Insights ===== */
+.sales-trend-badges,
+.sales-tab-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.sales-trend-bars {
+  display: grid;
+  align-items: end;
+  gap: 0.35rem;
+  padding: 0.75rem 0.5rem 0.4rem;
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  min-block-size: 112px;
+  overflow-x: auto;
+}
+
+/* ===== Farmer AI Assistant ===== */
+.assistant-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.assistant-chip {
+  text-align: left;
+  white-space: normal;
+  min-block-size: 38px;
+}
+
+.assistant-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.assistant-reply-card {
+  padding: 1rem;
+  background: var(--color-green-50);
+  border: 1px solid var(--color-green-200, var(--color-border));
+  border-radius: var(--radius-sm);
+  gap: 0.65rem;
+}
+
+.assistant-reply-text {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: break-word;
+}
+
+.assistant-bullet-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+/* ===== Product Listing Assistant ===== */
+.listing-assistant-box {
+  margin-top: 1rem;
+  padding: 1rem;
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  gap: 0.75rem;
+}
+
+.listing-suggestion-preview {
+  padding: 0.85rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  gap: 0.5rem;
+  overflow-wrap: break-word;
+}
+
+/* ===== Unified Farmer Intelligence Hub ===== */
+.intelligence-hub {
+  gap: 1.5rem;
+}
+
+.intelligence-hub-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

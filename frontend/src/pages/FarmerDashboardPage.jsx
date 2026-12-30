@@ -1,19 +1,46 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, formatDateTime } from '../api/client';
+import { getFarmerIntelligenceOverview } from '../api/farmerIntelligence';
+import FarmerAssistantPanel from '../components/FarmerAssistantPanel';
+import FarmerIntelligenceSection from '../components/FarmerIntelligenceSection';
 import StatusBadge from '../components/StatusBadge';
 
 export default function FarmerDashboardPage() {
   const [dashboard, setDashboard] = useState(null);
+  const [intelligence, setIntelligence] = useState(null);
+  const [intelligenceError, setIntelligenceError] = useState('');
+  const [intelligenceLoading, setIntelligenceLoading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
-    apiClient
-      .get('/farmer/dashboard')
-      .then((res) => setDashboard(res.data))
-      .catch((err) => setErrorMsg(extractApiError(err, 'Could not load farmer dashboard.').message))
-      .finally(() => setLoading(false));
+    let cancelled = false;
+    Promise.allSettled([apiClient.get('/farmer/dashboard'), getFarmerIntelligenceOverview()])
+      .then(([dashResult, intelResult]) => {
+        if (cancelled) return;
+        if (dashResult.status === 'fulfilled') {
+          setDashboard(dashResult.value.data);
+        } else {
+          setErrorMsg(extractApiError(dashResult.reason, 'Could not load farmer dashboard.').message);
+        }
+        if (intelResult.status === 'fulfilled') {
+          setIntelligence(intelResult.value);
+        } else {
+          setIntelligenceError(
+            extractApiError(intelResult.reason, 'Could not load Farmer Intelligence metrics.').message
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+          setIntelligenceLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (loading) return <p role="status">Loading farm dashboard...</p>;
@@ -30,7 +57,8 @@ export default function FarmerDashboardPage() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <Link to="/farmer/products" className="btn btn-primary">Manage Products</Link>
+          <Link to="/farmer/intelligence" className="btn btn-primary">Intelligence Hub</Link>
+          <Link to="/farmer/products" className="btn btn-outline">Manage Products</Link>
           <Link to="/farmer/orders" className="btn btn-accent">Manage Orders</Link>
         </div>
       </div>
@@ -65,6 +93,14 @@ export default function FarmerDashboardPage() {
           <div className="stat-value">{formatCurrency(dashboard.pendingEarnings)}</div>
         </div>
       </div>
+
+      <FarmerIntelligenceSection
+        overview={intelligence}
+        loading={intelligenceLoading}
+        error={intelligenceError}
+      />
+
+      <FarmerAssistantPanel />
 
       <section className="card">
         <div className="card-header">

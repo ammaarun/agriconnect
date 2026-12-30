@@ -20,6 +20,7 @@ import ConsumerProfilePage from './pages/ConsumerProfilePage';
 import ConsumerAssistantPage from './pages/ConsumerAssistantPage';
 
 import FarmerDashboardPage from './pages/FarmerDashboardPage';
+import FarmerIntelligencePage from './pages/FarmerIntelligencePage';
 import FarmerProfilePage from './pages/FarmerProfilePage';
 import FarmerProductsPage from './pages/FarmerProductsPage';
 import FarmerOrdersPage from './pages/FarmerOrdersPage';
@@ -59,6 +60,7 @@ export default function App() {
 
               <Route element={<ProtectedRoute allowedRoles={['FARMER']} />}>
                 <Route path="/farmer/dashboard" element={<FarmerDashboardPage />} />
+                <Route path="/farmer/intelligence" element={<FarmerIntelligencePage />} />
                 <Route path="/farmer/profile" element={<FarmerProfilePage />} />
                 <Route path="/farmer/products" element={<FarmerProductsPage />} />
                 <Route path="/farmer/orders" element={<FarmerOrdersPage />} />

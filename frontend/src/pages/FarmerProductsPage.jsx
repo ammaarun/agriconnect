@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency } from '../api/client';
+import {
+  analyzeProductListing,
+  getFarmerInventoryInsights,
+} from '../api/farmerIntelligence';
+import FarmerInventoryAssistantSection from '../components/FarmerInventoryAssistantSection';
+import FarmerListingAssistantPanel from '../components/FarmerListingAssistantPanel';
 import FarmerProductImagesPanel from '../components/FarmerProductImagesPanel';
 import FormField from '../components/FormField';
 import StatusBadge from '../components/StatusBadge';
@@ -26,11 +33,26 @@ const EMPTY_PRODUCT = {
 };
 
 export default function FarmerProductsPage() {
+  const location = useLocation();
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [form, setForm] = useState(EMPTY_PRODUCT);
   const [editingId, setEditingId] = useState(null);
-  const [stockEdit, setStockEdit] = useState({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' });
+  const [stockEdit, setStockEdit] = useState({
+    productId: null,
+    productName: '',
+    type: 'RESTOCK',
+    quantityChange: '',
+    note: '',
+    isEstimatedSuggestion: false,
+  });
+  const [inventoryWindowDays, setInventoryWindowDays] = useState(30);
+  const [inventoryInsights, setInventoryInsights] = useState(null);
+  const [inventoryLoading, setInventoryLoading] = useState(true);
+  const [inventoryError, setInventoryError] = useState('');
+  const [listingAnalysis, setListingAnalysis] = useState(null);
+  const [listingLoading, setListingLoading] = useState(false);
+  const [listingError, setListingError] = useState('');
   const [imagePanel, setImagePanel] = useState({ productId: null, images: [] });
   const [selectedFile, setSelectedFile] = useState(null);
   const [isPrimaryImage, setIsPrimaryImage] = useState(true);
@@ -56,9 +78,38 @@ export default function FarmerProductsPage() {
     }
   }, []);
 
+  const loadInventoryInsights = useCallback(async (days) => {
+    setInventoryLoading(true);
+    setInventoryError('');
+    try {
+      const data = await getFarmerInventoryInsights(days);
+      setInventoryInsights(data);
+    } catch (err) {
+      setInventoryError(extractApiError(err, 'Could not load Smart Inventory Assistant.').message);
+    } finally {
+      setInventoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    loadInventoryInsights(inventoryWindowDays);
+  }, [loadInventoryInsights, inventoryWindowDays]);
+
+  useEffect(() => {
+    const incomingDraft = location.state?.restockDraft;
+    if (incomingDraft?.productId) {
+      setStockEdit(incomingDraft);
+      setStatusMsg(
+        incomingDraft.isEstimatedSuggestion
+          ? `Prepared suggested restock (+${incomingDraft.quantityChange}) for ${incomingDraft.productName}. Review and approve below before stock changes.`
+          : `Opened stock adjustment for ${incomingDraft.productName}. Enter quantity and approve below.`
+      );
+    }
+  }, [location.state]);
 
   const handleSaveProduct = async (e) => {
     e.preventDefault();
@@ -92,6 +143,7 @@ export default function FarmerProductsPage() {
       setEditingId(null);
       setForm((prev) => ({ ...EMPTY_PRODUCT, categoryId: categories[0]?.id || prev.categoryId }));
       loadData();
+      loadInventoryInsights(inventoryWindowDays);
     } catch (err) {
       const parsed = extractApiError(err, 'Could not save product.');
       setErrorMsg(parsed.message);
@@ -122,6 +174,7 @@ export default function FarmerProductsPage() {
       await apiClient.delete(`/farmer/products/${productId}`);
       setStatusMsg('Product deactivated (soft deleted).');
       loadData();
+      loadInventoryInsights(inventoryWindowDays);
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not delete product.').message);
     }
@@ -137,12 +190,76 @@ export default function FarmerProductsPage() {
         quantityChange: Number(stockEdit.quantityChange),
         note: stockEdit.note.trim(),
       });
-      setStockEdit({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' });
+      setStockEdit({
+        productId: null,
+        productName: '',
+        type: 'RESTOCK',
+        quantityChange: '',
+        note: '',
+        isEstimatedSuggestion: false,
+      });
       setStatusMsg('Stock updated.');
       loadData();
+      loadInventoryInsights(inventoryWindowDays);
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not update stock.').message);
     }
+  };
+
+  const handlePrepareSuggestedRestock = (draft) => {
+    setStockEdit(draft);
+    setStatusMsg(
+      draft.isEstimatedSuggestion
+        ? `Prepared suggested restock (+${draft.quantityChange}) for ${draft.productName}. Review and approve below before stock changes.`
+        : `Opened stock adjustment for ${draft.productName}. Enter quantity and approve below.`
+    );
+  };
+
+  const handleAnalyzeListing = async (targetProduct = null) => {
+    setListingError('');
+    setListingLoading(true);
+    try {
+      const payload = targetProduct
+        ? {
+            productId: targetProduct.id,
+            name: targetProduct.name,
+            categoryId: targetProduct.categoryId,
+            description: targetProduct.description || '',
+            farmingType: targetProduct.farmingType || 'CONVENTIONAL',
+            unit: targetProduct.unit || 'KG',
+            location: targetProduct.location || '',
+          }
+        : {
+            productId: editingId || null,
+            name: form.name.trim(),
+            categoryId: form.categoryId || null,
+            description: form.description.trim(),
+            farmingType: form.farmingType,
+            unit: form.unit,
+            location: form.location.trim(),
+            imageCount: editingId && imagePanel.productId === editingId ? imagePanel.images.length : undefined,
+          };
+      const data = await analyzeProductListing(payload);
+      setListingAnalysis(data);
+    } catch (err) {
+      setListingError(extractApiError(err, 'Could not analyze listing right now.').message);
+    } finally {
+      setListingLoading(false);
+    }
+  };
+
+  const handleApplyListingText = (analysis) => {
+    setForm((prev) => ({
+      ...prev,
+      name: analysis.suggestedTitle || prev.name,
+      description: analysis.suggestedDescription || prev.description,
+    }));
+    setStatusMsg('Applied suggested title and description to the form. Review carefully before saving.');
+  };
+
+  const handleApplyListingCategory = (catId, catName) => {
+    setForm((prev) => ({ ...prev, categoryId: catId }));
+    setStatusMsg(`Selected suggested category "${catName}". Review before saving.`);
   };
 
   const openImages = async (productId) => {
@@ -234,6 +351,15 @@ export default function FarmerProductsPage() {
 
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
       {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      <FarmerInventoryAssistantSection
+        insights={inventoryInsights}
+        windowDays={inventoryWindowDays}
+        onWindowChange={setInventoryWindowDays}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onPrepareRestock={handlePrepareSuggestedRestock}
+      />
 
       <section className="card">
         <h2>{editingId ? 'Edit Product' : 'Add New Product'}</h2>
@@ -349,9 +475,17 @@ export default function FarmerProductsPage() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button type="submit" className="btn btn-primary">
               {editingId ? 'Save Changes' : 'Create Product'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={listingLoading}
+              onClick={() => handleAnalyzeListing(null)}
+            >
+              {listingLoading ? 'Analyzing...' : 'Listing Assistant Check'}
             </button>
             {editingId && (
               <button
@@ -359,6 +493,8 @@ export default function FarmerProductsPage() {
                 className="btn btn-ghost"
                 onClick={() => {
                   setEditingId(null);
+                  setListingAnalysis(null);
+                  setListingError('');
                   setForm({ ...EMPTY_PRODUCT, categoryId: categories[0]?.id || '' });
                 }}
               >
@@ -367,11 +503,30 @@ export default function FarmerProductsPage() {
             )}
           </div>
         </form>
+
+        <FarmerListingAssistantPanel
+          analysis={listingAnalysis}
+          loading={listingLoading}
+          error={listingError}
+          onApplyTextSuggestion={handleApplyListingText}
+          onApplyCategorySuggestion={handleApplyListingCategory}
+          onDismiss={() => {
+            setListingAnalysis(null);
+            setListingError('');
+          }}
+        />
       </section>
 
       {stockEdit.productId && (
         <section className="card">
-          <h2>Adjust Stock</h2>
+          <h2>
+            {stockEdit.productName ? `Adjust Stock — ${stockEdit.productName}` : 'Adjust Stock'}
+          </h2>
+          {stockEdit.isEstimatedSuggestion && (
+            <div className="alert alert-info" role="status">
+              <strong>Farmer Approval Required:</strong> This quantity is an estimated suggestion based on historical demand. Review and adjust if needed before clicking <strong>Approve &amp; Apply Stock Update</strong>.
+            </div>
+          )}
           <form onSubmit={handleAdjustStock} className="form-stack">
             <div className="grid-3">
               <FormField
@@ -400,12 +555,23 @@ export default function FarmerProductsPage() {
                 onChange={(e) => setStockEdit((p) => ({ ...p, note: e.target.value }))}
               />
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <button type="submit" className="btn btn-primary">Apply Stock Update</button>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-primary">
+                {stockEdit.isEstimatedSuggestion ? 'Approve & Apply Stock Update' : 'Apply Stock Update'}
+              </button>
               <button
                 type="button"
                 className="btn btn-ghost"
-                onClick={() => setStockEdit({ productId: null, type: 'RESTOCK', quantityChange: '', note: '' })}
+                onClick={() =>
+                  setStockEdit({
+                    productId: null,
+                    productName: '',
+                    type: 'RESTOCK',
+                    quantityChange: '',
+                    note: '',
+                    isEstimatedSuggestion: false,
+                  })
+                }
               >
                 Close
               </button>
@@ -459,7 +625,26 @@ export default function FarmerProductsPage() {
                       <button
                         type="button"
                         className="btn btn-outline btn-sm"
-                        onClick={() => setStockEdit({ productId: p.id, type: 'RESTOCK', quantityChange: '10', note: '' })}
+                        onClick={() => {
+                          startEdit(p);
+                          handleAnalyzeListing(p);
+                        }}
+                      >
+                        AI Check
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() =>
+                          setStockEdit({
+                            productId: p.id,
+                            productName: p.name,
+                            type: 'RESTOCK',
+                            quantityChange: '10',
+                            note: '',
+                            isEstimatedSuggestion: false,
+                          })
+                        }
                       >
                         Stock
                       </button>

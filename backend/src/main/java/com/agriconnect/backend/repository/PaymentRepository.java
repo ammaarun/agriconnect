@@ -38,4 +38,16 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
 
     @Query("SELECT COALESCE(SUM(p.amount), 0) FROM Payment p WHERE p.status = :status")
     BigDecimal sumAmountByStatus(@Param("status") PaymentStatus status);
+
+    @Query("""
+            SELECT DISTINCT p.order.id
+            FROM Payment p
+            WHERE p.status = :status
+              AND EXISTS (
+                  SELECT 1 FROM FarmerOrder fo
+                  WHERE fo.order.id = p.order.id AND fo.farmer.id = :farmerId
+              )
+            """)
+    List<UUID> findOrderIdsByFarmerIdAndPaymentStatus(@Param("farmerId") UUID farmerId,
+                                                      @Param("status") PaymentStatus status);
 }

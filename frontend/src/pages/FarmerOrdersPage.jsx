@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import apiClient, { extractApiError, formatCurrency, formatDateTime } from '../api/client';
+import { getFarmerSalesAnalytics } from '../api/farmerIntelligence';
+import FarmerSalesInsightsSection from '../components/FarmerSalesInsightsSection';
 import StatusBadge from '../components/StatusBadge';
 
 const NEXT_STATUS_OPTIONS = {
@@ -18,6 +20,23 @@ export default function FarmerOrdersPage() {
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(true);
+  const [salesWindowDays, setSalesWindowDays] = useState(30);
+  const [salesAnalytics, setSalesAnalytics] = useState(null);
+  const [salesLoading, setSalesLoading] = useState(true);
+  const [salesError, setSalesError] = useState('');
+
+  const loadSalesAnalytics = useCallback(async (days) => {
+    setSalesLoading(true);
+    setSalesError('');
+    try {
+      const data = await getFarmerSalesAnalytics(days);
+      setSalesAnalytics(data);
+    } catch (err) {
+      setSalesError(extractApiError(err, 'Could not load sales & business insights.').message);
+    } finally {
+      setSalesLoading(false);
+    }
+  }, []);
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
@@ -37,6 +56,10 @@ export default function FarmerOrdersPage() {
     loadOrders();
   }, [loadOrders]);
 
+  useEffect(() => {
+    loadSalesAnalytics(salesWindowDays);
+  }, [loadSalesAnalytics, salesWindowDays]);
+
   const handleStatusChange = async (farmerOrderId, targetStatus) => {
     setErrorMsg('');
     setStatusMsg('');
@@ -47,6 +70,7 @@ export default function FarmerOrdersPage() {
       });
       setStatusMsg(`Updated order status to ${targetStatus}.`);
       loadOrders();
+      loadSalesAnalytics(salesWindowDays);
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Could not update order status.').message);
     }
@@ -78,6 +102,14 @@ export default function FarmerOrdersPage() {
 
       {statusMsg && <div className="alert alert-success" role="status">{statusMsg}</div>}
       {errorMsg && <div className="alert alert-error" role="alert">{errorMsg}</div>}
+
+      <FarmerSalesInsightsSection
+        analytics={salesAnalytics}
+        windowDays={salesWindowDays}
+        onWindowChange={setSalesWindowDays}
+        loading={salesLoading}
+        error={salesError}
+      />
 
       {loading ? (
         <p role="status">Loading farm orders...</p>

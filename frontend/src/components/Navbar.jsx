@@ -85,6 +85,9 @@ export default function Navbar() {
           <NavLink to="/farmer/dashboard" className="nav-link" onClick={onClick}>
             Farm Dashboard
           </NavLink>
+          <NavLink to="/farmer/intelligence" className="nav-link" onClick={onClick}>
+            Intelligence
+          </NavLink>
           <NavLink to="/farmer/products" className="nav-link" onClick={onClick}>
             My Products
           </NavLink>

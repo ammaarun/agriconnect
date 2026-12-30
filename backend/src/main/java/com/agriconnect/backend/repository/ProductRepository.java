@@ -83,6 +83,11 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
 
     long countByFarmerIdAndActiveTrueAndExpiryDateBetween(UUID farmerId, LocalDate fromInclusive, LocalDate toInclusive);
 
+    long countByFarmerIdAndActiveTrueAndAvailableQuantityGreaterThan(UUID farmerId, BigDecimal threshold);
+
+    @Query("SELECT COALESCE(SUM(p.availableQuantity), 0) FROM Product p WHERE p.farmer.id = :farmerId AND p.active = true")
+    BigDecimal sumAvailableQuantityByFarmerIdAndActiveTrue(@Param("farmerId") UUID farmerId);
+
     @Query("""
             SELECT c.name
             FROM Product p
@@ -100,6 +105,9 @@ public interface ProductRepository extends JpaRepository<Product, UUID>, JpaSpec
     @EntityGraph(attributePaths = {"farmer", "farmer.user", "category"})
     List<Product> findTop5ByFarmerIdAndActiveTrueAndAvailableQuantityLessThanEqualOrderByAvailableQuantityAsc(
             UUID farmerId, BigDecimal threshold);
+
+    @EntityGraph(attributePaths = {"category"})
+    List<Product> findByFarmerIdAndActiveTrueOrderByAvailableQuantityAscNameAsc(UUID farmerId);
 
     @Query("""
             SELECT c.name AS categoryName,

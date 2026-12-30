@@ -159,8 +159,29 @@ class Phase24ConsumerFeaturesApiTests {
                 .andExpect(jsonPath("$.items[0].pricePerUnitLabel").value(containsString("INR 95.00 / KG")))
                 .andExpect(jsonPath("$.comparisonNote").value(containsString("zero estimated ratings")));
 
+        mockMvc.perform(get("/api/products/compare"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(containsString("ids")));
+
+        mockMvc.perform(get("/api/products/compare")
+                        .param("ids", ""))
+                .andExpect(status().isBadRequest());
+
         mockMvc.perform(get("/api/products/compare")
                         .param("ids", cheapVeg.getId().toString()))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(get("/api/products/compare")
+                        .param("ids",
+                                cheapVeg.getId().toString(),
+                                priceyVeg.getId().toString(),
+                                outOfStockVeg.getId().toString(),
+                                UUID.randomUUID().toString(),
+                                UUID.randomUUID().toString()))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(get("/api/products/compare")
+                        .param("ids", "not-a-valid-uuid"))
                 .andExpect(status().isBadRequest());
 
         mockMvc.perform(get("/api/products/compare")

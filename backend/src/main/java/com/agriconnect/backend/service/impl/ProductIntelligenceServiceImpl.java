@@ -1,6 +1,8 @@
 package com.agriconnect.backend.service.impl;
 
 import com.agriconnect.backend.dto.ConsumerContextResponse;
+import com.agriconnect.backend.dto.ProductComparisonItemResponse;
+import com.agriconnect.backend.dto.ProductComparisonResponse;
 import com.agriconnect.backend.dto.ProductRecommendationResponse;
 import com.agriconnect.backend.dto.ProductSearchSuggestionsResponse;
 import com.agriconnect.backend.dto.ProductSuggestionItemResponse;
@@ -13,11 +15,14 @@ import com.agriconnect.backend.entity.UserContextPreference;
 import com.agriconnect.backend.enums.ContextBudgetBand;
 import com.agriconnect.backend.enums.ContextFarmingPreference;
 import com.agriconnect.backend.enums.FarmingType;
+import com.agriconnect.backend.enums.MeasurementUnit;
 import com.agriconnect.backend.enums.MekoContextScope;
 import com.agriconnect.backend.enums.OrderStatus;
 import com.agriconnect.backend.enums.StockStatus;
+import com.agriconnect.backend.exception.BadRequestException;
 import com.agriconnect.backend.exception.ResourceNotFoundException;
 import com.agriconnect.backend.mapper.PublicProductMapper;
+import com.agriconnect.backend.repository.CartItemRepository;
 import com.agriconnect.backend.repository.CategoryRepository;
 import com.agriconnect.backend.repository.OrderItemRepository;
 import com.agriconnect.backend.repository.ProductImageRepository;
@@ -30,12 +35,15 @@ import com.agriconnect.backend.service.impl.ProductActivitySupport.PrivacySafePo
 import com.agriconnect.backend.service.impl.ProductActivitySupport.ScoredProduct;
 import com.agriconnect.backend.util.ProductPolicy;
 import com.agriconnect.backend.util.ProductSearchSupport;
+import com.agriconnect.backend.util.PromptSafetySupport;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,6 +69,7 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
     private final UserContextPreferenceRepository preferenceRepository;
     private final OrderItemRepository orderItemRepository;
     private final WishlistItemRepository wishlistItemRepository;
+    private final CartItemRepository cartItemRepository;
     private final PublicProductMapper publicProductMapper;
     private final ProductActivitySupport activitySupport;
 
@@ -73,12 +82,36 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
             WishlistItemRepository wishlistItemRepository,
             PublicProductMapper publicProductMapper,
             ProductActivitySupport activitySupport) {
+        this(
+                productRepository,
+                productImageRepository,
+                categoryRepository,
+                preferenceRepository,
+                orderItemRepository,
+                wishlistItemRepository,
+                null,
+                publicProductMapper,
+                activitySupport);
+    }
+
+    @Autowired
+    public ProductIntelligenceServiceImpl(
+            ProductRepository productRepository,
+            ProductImageRepository productImageRepository,
+            CategoryRepository categoryRepository,
+            UserContextPreferenceRepository preferenceRepository,
+            OrderItemRepository orderItemRepository,
+            WishlistItemRepository wishlistItemRepository,
+            CartItemRepository cartItemRepository,
+            PublicProductMapper publicProductMapper,
+            ProductActivitySupport activitySupport) {
         this.productRepository = productRepository;
         this.productImageRepository = productImageRepository;
         this.categoryRepository = categoryRepository;
         this.preferenceRepository = preferenceRepository;
         this.orderItemRepository = orderItemRepository;
         this.wishlistItemRepository = wishlistItemRepository;
+        this.cartItemRepository = cartItemRepository;
         this.publicProductMapper = publicProductMapper;
         this.activitySupport = activitySupport;
     }
@@ -181,6 +214,126 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
 
     @Override
     @Transactional(readOnly = true)
+    public List<ProductRecommendationResponse> getProductAlternatives(UUID productId, int limit) {
+        Product anchor = productRepository.findWithDetailsById(productId)
+                .orElseThrow(() -> new ResourceNotFoundException("Product not found"));
+        if (!ProductPolicy.isPubliclyAvailable(anchor)) {
+            throw new ResourceNotFoundException("Product not found");
+        }
+        int safeLimit = clampLimit(limit, 4, 12);
+
+        List<Product> inStockCatalog = productRepository.findAll(
+                ProductSpecifications.publicCatalog(null, null, null, null, null, null, true),
+                PageRequest.of(0, CATALOG_SCAN_CAP, Sort.by(Sort.Direction.DESC, "createdAt")))
+                .getContent();
+
+        List<RankedRecommendation> ranked = inStockCatalog.stream()
+                .filter(candidate -> !candidate.getId().equals(anchor.getId()))
+                .map(candidate -> scoreAlternativeCandidate(anchor, candidate))
+                .sorted(Comparator.comparingInt(RankedRecommendation::score).reversed()
+                        .thenComparing(r -> r.product().getPrice())
+                        .thenComparing(r -> r.product().getId()))
+                .limit(safeLimit)
+                .toList();
+
+        return toRecommendationResponses(ranked);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public ProductComparisonResponse compareProducts(List<UUID> productIds) {
+        if (productIds == null || productIds.isEmpty()) {
+            throw new BadRequestException("Select between 2 and 4 products to compare");
+        }
+        Set<UUID> distinctIds = new LinkedHashSet<>();
+        for (UUID id : productIds) {
+            if (id != null) {
+                distinctIds.add(id);
+            }
+        }
+        if (distinctIds.size() < 2 || distinctIds.size() > 4) {
+            throw new BadRequestException("Select between 2 and 4 distinct products to compare");
+        }
+
+        List<Product> resolved = new ArrayList<>(distinctIds.size());
+        for (UUID id : distinctIds) {
+            Product product = productRepository.findWithDetailsById(id)
+                    .orElseThrow(() -> new ResourceNotFoundException("Product not found for comparison"));
+            if (!ProductPolicy.isPubliclyAvailable(product)) {
+                throw new ResourceNotFoundException("Product not found for comparison");
+            }
+            resolved.add(product);
+        }
+
+        Map<UUID, String> images = loadImages(resolved);
+        List<ProductComparisonItemResponse> items = resolved.stream()
+                .map(p -> new ProductComparisonItemResponse(
+                        p.getId(),
+                        p.getName(),
+                        p.getCategory().getName(),
+                        p.getCategory().getSlug(),
+                        p.getDescription(),
+                        p.getPrice(),
+                        p.getUnit(),
+                        "INR " + p.getPrice().setScale(2, RoundingMode.HALF_UP) + " / " + p.getUnit().name(),
+                        computeNormalizedRateLabel(p.getPrice(), p.getUnit()),
+                        p.getAvailableQuantity(),
+                        StockStatus.fromQuantity(p.getAvailableQuantity()),
+                        p.getFarmingType(),
+                        p.isOrganicVerified(),
+                        p.getFarmer().getFarmName(),
+                        p.getFarmer().getCity(),
+                        p.getFarmer().getState(),
+                        p.getLocation(),
+                        images.get(p.getId()),
+                        p.getHarvestDate(),
+                        p.getExpiryDate()))
+                .toList();
+
+        UUID lowestPriceId = resolved.stream()
+                .min(Comparator.comparing(Product::getPrice).thenComparing(Product::getId))
+                .map(Product::getId)
+                .orElse(null);
+
+        boolean mixedUnits = resolved.stream().map(Product::getUnit).distinct().count() > 1;
+        String note = mixedUnits
+                ? "Comparing verified catalog prices, stock status, units, and farm origin. Listed unit types differ across items — check unit labels carefully."
+                : "Comparing verified catalog prices, stock status, farming practices, and farm origin with zero estimated ratings.";
+
+        return new ProductComparisonResponse(items, lowestPriceId, note);
+    }
+
+    private RankedRecommendation scoreAlternativeCandidate(Product anchor, Product candidate) {
+        RankedRecommendation base = scoreRelatedCandidate(anchor, candidate);
+        int score = base.score() + 40;
+        boolean sameCategory = candidate.getCategory().getId().equals(anchor.getCategory().getId());
+        if (sameCategory) {
+            score += 35;
+        }
+        if (candidate.getPrice().compareTo(anchor.getPrice()) <= 0) {
+            score += 12;
+        }
+        String badge = candidate.isOrganicVerified() ? "Organic Alternative" : "In-Stock Alternative";
+        String reason = sameCategory
+                ? "In-stock alternative in " + candidate.getCategory().getName() + " from " + candidate.getFarmer().getFarmName()
+                : "Available in-stock substitute from " + candidate.getFarmer().getFarmName();
+        return new RankedRecommendation(candidate, score, reason, badge);
+    }
+
+    private String computeNormalizedRateLabel(BigDecimal price, MeasurementUnit unit) {
+        if (price == null || unit == null) {
+            return null;
+        }
+        return switch (unit) {
+            case KG -> "INR " + price.setScale(2, RoundingMode.HALF_UP) + " / KG";
+            case GRAM -> "INR " + price.multiply(new BigDecimal("1000")).setScale(2, RoundingMode.HALF_UP) + " / KG (computed)";
+            case LITRE -> "INR " + price.setScale(2, RoundingMode.HALF_UP) + " / LITRE";
+            default -> null;
+        };
+    }
+
+    @Override
+    @Transactional(readOnly = true)
     public TrendingDiscoveryResponse getTrendingProducts(int limit) {
         int safeLimit = clampLimit(limit, 8, 20);
         List<Product> candidates = loadPublicInStockPreferredCandidates();
@@ -212,7 +365,20 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
                         consumerUserId, MekoContextScope.CONSUMER_ASSISTANT, now);
 
         ConsumerProfileSignals signals = buildConsumerSignals(consumerUserId, activePref.orElse(null));
-        List<Product> candidates = loadPublicInStockPreferredCandidates();
+        Set<UUID> inCartIds = cartItemRepository != null
+                ? new LinkedHashSet<>(cartItemRepository.findProductIdsByUserId(consumerUserId))
+                : Set.of();
+
+        List<Product> inStockCandidates = productRepository.findAll(
+                ProductSpecifications.publicCatalog(null, null, null, null, null, null, true),
+                PageRequest.of(0, CATALOG_SCAN_CAP, Sort.by(Sort.Direction.DESC, "createdAt")))
+                .getContent();
+        List<Product> candidates = inStockCandidates.stream()
+                .filter(p -> !inCartIds.contains(p.getId()))
+                .toList();
+        if (candidates.size() < safeLimit) {
+            candidates = inStockCandidates;
+        }
         Map<UUID, PrivacySafePopularity> activityMap = activitySupport.loadPrivacySafePopularity();
 
         List<RankedRecommendation> ranked = candidates.stream()
@@ -238,15 +404,18 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
             ConsumerContextResponse structuredContext,
             int limit) {
         int safeLimit = clampLimit(limit, 4, 12);
-        String normalizedPrompt = ProductSearchSupport.normalizeAndValidateSearch(prompt);
-        List<String> queryTokens = ProductSearchSupport.tokenize(normalizedPrompt).stream()
-                .filter(t -> !Set.of("find", "show", "need", "want", "looking", "fresh", "please",
-                        "some", "best", "good", "recommend", "suggest", "products", "produce",
-                        "from", "with", "that", "this", "what").contains(t))
-                .toList();
+        String cleanedPrompt = PromptSafetySupport.cleanUserInput(prompt, 300);
+        ProductSearchSupport.ShoppingIntent intent = ProductSearchSupport.extractShoppingIntent(cleanedPrompt);
+        String normalizedPrompt = intent.cleanedQuery() != null
+                ? ProductSearchSupport.normalizeAndValidateSearch(
+                        PromptSafetySupport.cleanUserInput(intent.cleanedQuery(), ProductSearchSupport.MAX_SEARCH_LENGTH))
+                : null;
+        List<String> queryTokens = intent.tokens();
 
         List<Product> candidates = productRepository.findAll(
-                ProductSpecifications.publicCatalog(null, null, null, null, null, null, true),
+                ProductSpecifications.publicCatalog(
+                        null, null, null,
+                        intent.minPrice(), intent.maxPrice(), intent.farmingType(), true),
                 PageRequest.of(0, CATALOG_SCAN_CAP, Sort.by(Sort.Direction.DESC, "createdAt")))
                 .getContent();
 
@@ -260,21 +429,53 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
                         consumerUserId, MekoContextScope.CONSUMER_ASSISTANT, Instant.now());
 
         ConsumerProfileSignals signals = buildConsumerSignalsFromContext(
-                consumerUserId, activePref.orElse(null), structuredContext, contextTexts, prompt);
+                consumerUserId, activePref.orElse(null), structuredContext, contextTexts, cleanedPrompt);
 
-        List<Product> selected = candidates.stream()
-                .map(product -> scoreAssistantCandidate(product, normalizedPrompt, queryTokens, signals))
+        boolean multiItemIntent = "COMPARE".equals(intent.intentMode()) || "MEAL_BASKET".equals(intent.intentMode());
+
+        List<Product> rankedProducts = candidates.stream()
+                .map(product -> scoreAssistantCandidate(product, normalizedPrompt, queryTokens, intent, signals, multiItemIntent))
+                .filter(r -> queryTokens.isEmpty() || r.score() > -100)
                 .sorted(Comparator.comparingInt(RankedRecommendation::score).reversed()
                         .thenComparing(r -> r.product().getCreatedAt(), Comparator.nullsLast(Comparator.reverseOrder()))
                         .thenComparing(r -> r.product().getId()))
-                .limit(safeLimit)
                 .map(RankedRecommendation::product)
                 .toList();
+
+        List<Product> selected = multiItemIntent
+                ? diversifySelectedProducts(rankedProducts, safeLimit)
+                : rankedProducts.stream().limit(safeLimit).toList();
 
         Map<UUID, String> images = loadImages(selected);
         return selected.stream()
                 .map(p -> publicProductMapper.toSummary(p, images.get(p.getId())))
                 .toList();
+    }
+
+    private List<Product> diversifySelectedProducts(List<Product> ordered, int limit) {
+        if (ordered.size() <= limit) {
+            return ordered;
+        }
+        List<Product> picked = new ArrayList<>();
+        Set<UUID> seenCategories = new LinkedHashSet<>();
+        Set<UUID> pickedIds = new LinkedHashSet<>();
+        for (Product product : ordered) {
+            if (seenCategories.add(product.getCategory().getId()) && pickedIds.add(product.getId())) {
+                picked.add(product);
+                if (picked.size() >= limit) {
+                    return picked;
+                }
+            }
+        }
+        for (Product product : ordered) {
+            if (pickedIds.add(product.getId())) {
+                picked.add(product);
+                if (picked.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return picked;
     }
 
     private List<Product> loadPublicInStockPreferredCandidates() {
@@ -474,13 +675,42 @@ public class ProductIntelligenceServiceImpl implements ProductIntelligenceServic
             Product product,
             String normalizedPrompt,
             List<String> queryTokens,
-            ConsumerProfileSignals signals) {
+            ProductSearchSupport.ShoppingIntent intent,
+            ConsumerProfileSignals signals,
+            boolean multiItemIntent) {
         RankedRecommendation base = scorePersonalCandidate(product, signals, PrivacySafePopularity.SUPPRESSED);
         int score = base.score();
+        if (intent.locationHint() != null && !intent.locationHint().isBlank()) {
+            String locHay = (safeLower(product.getLocation()) + " "
+                    + safeLower(product.getFarmer().getCity()) + " "
+                    + safeLower(product.getFarmer().getState()));
+            if (locHay.contains(intent.locationHint())) {
+                score += 65;
+            }
+        }
         if (!queryTokens.isEmpty()) {
-            ProductSearchSupport.SearchScore searchScore = ProductSearchSupport.scoreProduct(
-                    product, normalizedPrompt != null ? normalizedPrompt : "", queryTokens, true);
-            score += searchScore.score() * 3;
+            if (multiItemIntent) {
+                int tokenMatches = 0;
+                for (String token : queryTokens) {
+                    ProductSearchSupport.SearchScore singleScore = ProductSearchSupport.scoreProduct(
+                            product, token, List.of(token), true);
+                    if (singleScore.score() > 0) {
+                        tokenMatches++;
+                        score += singleScore.score() * 4;
+                    }
+                }
+                if (tokenMatches == 0) {
+                    score -= 150;
+                }
+            } else {
+                ProductSearchSupport.SearchScore searchScore = ProductSearchSupport.scoreProduct(
+                        product, normalizedPrompt != null ? normalizedPrompt : "", queryTokens, true);
+                if (searchScore.score() > 0) {
+                    score += searchScore.score() * 3;
+                } else if (intent.maxPrice() == null && intent.minPrice() == null && intent.locationHint() == null) {
+                    score -= 40;
+                }
+            }
         }
         return new RankedRecommendation(product, score, base.reason(), base.badge());
     }

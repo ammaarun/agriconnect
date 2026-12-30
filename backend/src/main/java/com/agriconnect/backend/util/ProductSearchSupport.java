@@ -10,11 +10,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Pure utility for bounded tokenization, farming-type keyword awareness,
- * deterministic relevance scoring, and bounded typo tolerance on public catalog products.
+ * deterministic relevance scoring, natural-language shopping intent extraction,
+ * and bounded typo tolerance on public catalog products.
  */
 public final class ProductSearchSupport {
 
@@ -23,6 +25,24 @@ public final class ProductSearchSupport {
 
     private static final Pattern QUERY_SPLIT_PATTERN = Pattern.compile("[^\\p{L}\\p{Nd}-]+");
     private static final Pattern WORD_SPLIT_PATTERN = Pattern.compile("[^\\p{L}\\p{Nd}]+");
+    private static final Pattern MAX_PRICE_PATTERN = Pattern.compile(
+            "(?i)\\b(?:under|below|less\\s+than|max|upto|up\\s+to|within|budget)\\s*(?:rs\\.?|inr|₹)?\\s*(\\d+(?:\\.\\d{1,2})?)\\b");
+    private static final Pattern MIN_PRICE_PATTERN = Pattern.compile(
+            "(?i)\\b(?:above|over|more\\s+than|min|at\\s+least)\\s*(?:rs\\.?|inr|₹)?\\s*(\\d+(?:\\.\\d{1,2})?)\\b");
+    private static final Pattern LOCATION_HINT_PATTERN = Pattern.compile(
+            "(?i)\\b(?:from|near|around|in)\\s+([a-z][a-z-]{2,30})(?:\\s+farms?)?\\b");
+    private static final Set<String> NL_FILLER_TOKENS = Set.of(
+            "show", "me", "find", "search", "need", "want", "looking", "for", "please", "some",
+            "under", "below", "less", "than", "above", "over", "more", "within", "budget", "max", "min",
+            "rupee", "rupees", "rs", "inr", "suggest", "recommend", "best", "good", "cheap", "cheaper",
+            "dinner", "lunch", "breakfast", "meal", "basket", "items", "products", "produce",
+            "compare", "between", "and", "or", "with", "that", "this", "what", "which",
+            "from", "near", "nearby", "around", "farms", "farm", "local", "available", "stock",
+            "alternative", "alternatives", "similar", "instead");
+    private static final Set<String> NON_LOCATION_WORDS = Set.of(
+            "stock", "organic", "conventional", "budget", "dinner", "lunch", "breakfast",
+            "cart", "wishlist", "order", "orders", "india", "season", "winter", "summer", "monsoon",
+            "fresh", "harvest", "today", "tomorrow", "rupees", "inr", "farmers", "farmer");
 
     private ProductSearchSupport() {
     }
@@ -306,6 +326,127 @@ public final class ProductSearchSupport {
         return value == null ? "" : value.toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * Parses structured shopping signals (budget ceiling/floor, farming preference,
+     * stock requirement, location hint, and clean produce tokens) from natural-language input.
+     */
+    public static ShoppingIntent extractShoppingIntent(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return new ShoppingIntent("DISCOVERY", null, null, null, null, null, List.of());
+        }
+        String normalized = rawQuery.trim();
+        String lower = normalized.toLowerCase(Locale.ROOT);
+
+        BigDecimal maxPrice = extractPriceBound(MAX_PRICE_PATTERN, normalized);
+        BigDecimal minPrice = extractPriceBound(MIN_PRICE_PATTERN, normalized);
+        if (minPrice != null && maxPrice != null && minPrice.compareTo(maxPrice) > 0) {
+            minPrice = null;
+        }
+
+        FarmingType farmingType = null;
+        if (lower.contains("organic")) {
+            farmingType = FarmingType.ORGANIC;
+        } else if (lower.contains("conventional")) {
+            farmingType = FarmingType.CONVENTIONAL;
+        }
+
+        Boolean inStockOnly = (lower.contains("in stock") || lower.contains("available now") || lower.contains("available"))
+                ? Boolean.TRUE
+                : null;
+
+        String locationHint = null;
+        Matcher locMatcher = LOCATION_HINT_PATTERN.matcher(normalized);
+        while (locMatcher.find()) {
+            String candidate = locMatcher.group(1).trim().toLowerCase(Locale.ROOT);
+            if (!NON_LOCATION_WORDS.contains(candidate) && !NL_FILLER_TOKENS.contains(candidate)) {
+                locationHint = candidate;
+                break;
+            }
+        }
+
+        String intentMode = "DISCOVERY";
+        if (lower.contains("compare") || lower.contains(" vs ")) {
+            intentMode = "COMPARE";
+        } else if (lower.contains("alternative") || lower.contains("out of stock") || lower.contains("instead of")) {
+            intentMode = "ALTERNATIVE";
+        } else if (lower.contains("basket") || lower.contains("dinner") || lower.contains("meal")
+                || lower.contains("breakfast") || lower.contains("lunch")) {
+            intentMode = "MEAL_BASKET";
+        } else if (maxPrice != null || minPrice != null || lower.contains("budget") || lower.contains("cheap")) {
+            intentMode = "BUDGET";
+        } else if (locationHint != null || lower.contains("nearby") || lower.contains("local farm")) {
+            intentMode = "NEARBY";
+        }
+
+        String cleanedWithoutPricePhrases = MAX_PRICE_PATTERN.matcher(normalized).replaceAll(" ");
+        cleanedWithoutPricePhrases = MIN_PRICE_PATTERN.matcher(cleanedWithoutPricePhrases).replaceAll(" ");
+        String[] parts = QUERY_SPLIT_PATTERN.split(cleanedWithoutPricePhrases.toLowerCase(Locale.ROOT));
+        Set<String> filteredTokens = new LinkedHashSet<>();
+        for (String part : parts) {
+            String token = part.trim();
+            if (token.isEmpty() || NL_FILLER_TOKENS.contains(token)) {
+                continue;
+            }
+            if ("fresh".equals(token) && (maxPrice != null || minPrice != null || !"DISCOVERY".equals(intentMode))) {
+                continue;
+            }
+            if (token.chars().allMatch(Character::isDigit)) {
+                continue;
+            }
+            filteredTokens.add(token);
+            if (filteredTokens.size() >= MAX_SEARCH_TOKENS) {
+                break;
+            }
+        }
+
+        List<String> tokenList = List.copyOf(filteredTokens);
+        String cleanedQuery = tokenList.isEmpty() ? null : String.join(" ", tokenList);
+        return new ShoppingIntent(
+                intentMode,
+                cleanedQuery,
+                minPrice,
+                maxPrice,
+                farmingType,
+                locationHint,
+                inStockOnly,
+                tokenList);
+    }
+
+    private static BigDecimal extractPriceBound(Pattern pattern, String input) {
+        Matcher matcher = pattern.matcher(input);
+        if (!matcher.find()) {
+            return null;
+        }
+        try {
+            BigDecimal parsed = new BigDecimal(matcher.group(1));
+            return parsed.compareTo(BigDecimal.ZERO) > 0 ? parsed : null;
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
     public record SearchScore(int score, boolean fuzzyMatched) {
+    }
+
+    public record ShoppingIntent(
+            String intentMode,
+            String cleanedQuery,
+            BigDecimal minPrice,
+            BigDecimal maxPrice,
+            FarmingType farmingType,
+            String locationHint,
+            Boolean inStockOnly,
+            List<String> tokens
+    ) {
+        public ShoppingIntent(
+                String intentMode,
+                String cleanedQuery,
+                BigDecimal minPrice,
+                BigDecimal maxPrice,
+                FarmingType farmingType,
+                String locationHint,
+                List<String> tokens) {
+            this(intentMode, cleanedQuery, minPrice, maxPrice, farmingType, locationHint, null, tokens);
+        }
     }
 }

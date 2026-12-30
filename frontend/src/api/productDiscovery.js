@@ -109,3 +109,40 @@ export async function getRelatedProducts(productId, limit = 4, options = {}) {
     .map(normalizeRecommendationItem)
     .filter((item) => item && String(item.product.id) !== targetId);
 }
+
+export async function getProductAlternatives(productId, limit = 4, options = {}) {
+  if (!productId) {
+    return [];
+  }
+  const client = options.client || apiClient;
+  const safeLimit = clampPositiveInt(limit, 4, 12);
+  const { data } = await client.get(`/products/${productId}/alternatives`, {
+    params: { limit: safeLimit },
+    signal: options.signal,
+  });
+
+  if (!Array.isArray(data)) {
+    throw new Error('Unexpected response structure from product alternatives endpoint.');
+  }
+
+  const targetId = String(productId);
+  return data
+    .map(normalizeRecommendationItem)
+    .filter((item) => item && String(item.product.id) !== targetId);
+}
+
+export async function compareProducts(productIds = [], options = {}) {
+  const uniqueIds = Array.from(new Set((productIds || []).map((id) => String(id).trim()).filter(Boolean)));
+  if (uniqueIds.length < 2 || uniqueIds.length > 4) {
+    throw new Error('Select between 2 and 4 products to compare.');
+  }
+  const client = options.client || apiClient;
+  const { data } = await client.get('/products/compare', {
+    params: { ids: uniqueIds.join(',') },
+    signal: options.signal,
+  });
+  if (!data || typeof data !== 'object' || !Array.isArray(data.items)) {
+    throw new Error('Unexpected response structure from product comparison endpoint.');
+  }
+  return data;
+}

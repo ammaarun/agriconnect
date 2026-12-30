@@ -46,6 +46,17 @@ public final class ProductSpecifications {
                                                        BigDecimal maxPrice,
                                                        FarmingType farmingType,
                                                        Boolean inStockOnly) {
+        return publicCatalog(search, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly, null);
+    }
+
+    public static Specification<Product> publicCatalog(String search,
+                                                       UUID categoryId,
+                                                       String categorySlug,
+                                                       BigDecimal minPrice,
+                                                       BigDecimal maxPrice,
+                                                       FarmingType farmingType,
+                                                       Boolean inStockOnly,
+                                                       String location) {
         return (root, query, cb) -> {
             List<Predicate> predicates = new ArrayList<>();
 
@@ -66,6 +77,9 @@ public final class ProductSpecifications {
                     tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("category").get("name"), "")), pattern, '\\'));
                     tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("category").get("slug"), "")), pattern, '\\'));
                     tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("location"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("farmer").get("farmName"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("farmer").get("city"), "")), pattern, '\\'));
+                    tokenBranches.add(cb.like(cb.lower(cb.coalesce(root.get("farmer").get("state"), "")), pattern, '\\'));
 
                     if (ProductSearchSupport.matchesFarmingTypeToken(token, FarmingType.ORGANIC)) {
                         tokenBranches.add(cb.equal(root.get("farmingType"), FarmingType.ORGANIC));
@@ -76,6 +90,15 @@ public final class ProductSpecifications {
                     }
                     predicates.add(cb.or(tokenBranches.toArray(Predicate[]::new)));
                 }
+            }
+            if (location != null && !location.isBlank()) {
+                String locPattern = "%" + ProductSearchSupport.escapeLike(location.trim().toLowerCase(Locale.ROOT)) + "%";
+                predicates.add(cb.or(
+                        cb.like(cb.lower(cb.coalesce(root.get("location"), "")), locPattern, '\\'),
+                        cb.like(cb.lower(cb.coalesce(root.get("farmer").get("city"), "")), locPattern, '\\'),
+                        cb.like(cb.lower(cb.coalesce(root.get("farmer").get("state"), "")), locPattern, '\\'),
+                        cb.like(cb.lower(cb.coalesce(root.get("farmer").get("farmName"), "")), locPattern, '\\')
+                ));
             }
             if (categoryId != null) {
                 predicates.add(cb.equal(root.get("category").get("id"), categoryId));

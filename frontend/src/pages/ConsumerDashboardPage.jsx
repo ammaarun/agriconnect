@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, formatDateTime } from '../api/client';
+import { getConsumerIntelligenceOverview } from '../api/consumerIntelligence';
 import { canFetchConsumerRecommendations, getConsumerRecommendations } from '../api/productDiscovery';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
+import ConsumerIntelligenceSection from '../components/ConsumerIntelligenceSection';
 import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
 import { isRequestCanceled } from '../utils/productSearch';
+import { loadRecentProducts } from '../utils/recentProducts';
 
 export default function ConsumerDashboardPage() {
   const { user, isAuthenticated } = useAuth();
@@ -20,8 +23,40 @@ export default function ConsumerDashboardPage() {
   const [recommendedItems, setRecommendedItems] = useState([]);
   const [recommendedLoading, setRecommendedLoading] = useState(false);
   const [recommendedError, setRecommendedError] = useState('');
+  const [intelligenceOverview, setIntelligenceOverview] = useState(null);
+  const [intelligenceLoading, setIntelligenceLoading] = useState(false);
+  const [intelligenceError, setIntelligenceError] = useState('');
+  const [recentProducts, setRecentProducts] = useState([]);
   const [actionMsg, setActionMsg] = useState('');
   const [actionError, setActionError] = useState('');
+
+  useEffect(() => {
+    setRecentProducts(loadRecentProducts(user?.id));
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!isConsumer) {
+      setIntelligenceOverview(null);
+      setIntelligenceLoading(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setIntelligenceLoading(true);
+    setIntelligenceError('');
+    getConsumerIntelligenceOverview({ signal: controller.signal })
+      .then((data) => setIntelligenceOverview(data))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setIntelligenceError(extractApiError(err, 'Could not load shopping intelligence.').message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIntelligenceLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [isConsumer]);
 
   useEffect(() => {
     apiClient
@@ -151,6 +186,16 @@ export default function ConsumerDashboardPage() {
         <div className="alert alert-error" role="alert">
           {actionError}
         </div>
+      )}
+
+      {isConsumer && (
+        <ConsumerIntelligenceSection
+          overview={intelligenceOverview}
+          loading={intelligenceLoading}
+          errorMsg={intelligenceError}
+          recentProducts={recentProducts}
+          onAddToCart={handleAddToCart}
+        />
       )}
 
       {isConsumer && (

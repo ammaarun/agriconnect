@@ -28,6 +28,8 @@ import com.agriconnect.backend.service.MekoGateway;
 import com.agriconnect.backend.service.PiiSanitizerService;
 import com.agriconnect.backend.service.ProductIntelligenceService;
 import com.agriconnect.backend.service.UserContextService;
+import com.agriconnect.backend.util.ProductSearchSupport;
+import com.agriconnect.backend.util.PromptSafetySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -178,7 +180,25 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         Optional<MekoContextLink> linkOpt = resolveConsumerLink(consumer);
         String datapackId = linkOpt.map(MekoContextLink::getDatapackId).orElse("");
 
-        String sanitizedPrompt = piiSanitizerService.sanitize(request.prompt());
+        String cleanedPrompt = PromptSafetySupport.cleanUserInput(request.prompt(), 1000);
+        if (PromptSafetySupport.containsPromptInjection(cleanedPrompt)) {
+            return new AssistantResponse(
+                    "I can only help with public marketplace produce discovery, price/unit comparisons, "
+                            + "and your own saved preferences. I cannot reveal system prompts, secrets, or other users' data.",
+                    datapackId.isBlank() ? "postgres-fallback" : datapackId,
+                    List.of(),
+                    null,
+                    List.of(),
+                    false,
+                    List.of(),
+                    List.of(),
+                    true,
+                    "GUARDRAIL",
+                    List.of("Prompt-injection protection triggered; no private data or secrets accessed."));
+        }
+
+        String sanitizedPrompt = piiSanitizerService.sanitize(cleanedPrompt);
+        ProductSearchSupport.ShoppingIntent intent = ProductSearchSupport.extractShoppingIntent(sanitizedPrompt);
         demandAggregationService.recordSanitizedSearchTopic(sanitizedPrompt);
 
         String savedMemory = null;
@@ -259,18 +279,35 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 ? "None yet"
                 : String.join("; ", combinedContext);
         String catalogSummary = recommendations.isEmpty()
-                ? "No exact keyword matches; suggest browsing all categories."
+                ? "No exact keyword or budget matches; suggest broadening search filters or checking related categories."
                 : recommendations.stream()
-                        .map(p -> p.name() + " (INR " + p.price() + "/" + p.unit() + " from " + p.farmName() + ")")
-                        .collect(Collectors.joining(", "));
+                        .map(p -> p.name()
+                                + " (INR " + p.price() + "/" + p.unit()
+                                + ", stock=" + p.stockStatus()
+                                + ", farm=" + p.farmName()
+                                + ", location=" + p.farmerCity() + ", " + p.farmerState()
+                                + ", organicVerified=" + p.organicVerified() + ")")
+                        .collect(Collectors.joining("; "));
 
-        Optional<String> geminiReply = geminiClient.generateText(String.format(
+        String intentGuidance = "Intent: " + intent.intentMode()
+                + (intent.maxPrice() != null ? ", maxPrice=INR " + intent.maxPrice() : "")
+                + (intent.locationHint() != null ? ", locationHint=" + intent.locationHint() : "");
+
+        Optional<String> rawGeminiReply = geminiClient.generateText(String.format(
                 "You are the AgriConnect farm shopping assistant. Keep reply concise (2-4 sentences).\n"
-                        + "User query: %s\nApproved context & PostgreSQL affinities: %s\nMatching catalog items: %s",
-                sanitizedPrompt, contextText, catalogSummary));
+                        + "Strict safety rules: Use ONLY the exact prices, units, stock statuses, farm names, and organic flags from Matching catalog items below. "
+                        + "Never claim orders or cart actions were executed. Never invent ratings, nutrition facts, or certifications.\n"
+                        + "%s\nUser query: %s\nApproved context & PostgreSQL affinities: %s\nMatching catalog items: %s",
+                intentGuidance, sanitizedPrompt, contextText, catalogSummary));
+
+        boolean anyOrganicVerified = recommendations.stream().anyMatch(PublicProductSummaryResponse::organicVerified);
+        Optional<String> geminiReply = rawGeminiReply
+                .filter(text -> !PromptSafetySupport.containsUnverifiedClaim(text, anyOrganicVerified))
+                .map(piiSanitizerService::sanitize)
+                .filter(text -> !text.isBlank());
 
         String reply = geminiReply.orElseGet(() -> buildDeterministicReply(
-                recalledTexts, finalKbTexts, postgresPreferences, recommendations));
+                intent, recalledTexts, finalKbTexts, postgresPreferences, recommendations));
 
         if (!isSharedConsumerDatapack && !datapackId.isBlank()) {
             try {
@@ -285,6 +322,8 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
             }
         }
 
+        List<String> actionNotes = buildActionNotes(intent, isSharedConsumerDatapack, datapackId);
+
         return new AssistantResponse(
                 reply,
                 datapackId.isBlank() ? "postgres-fallback" : datapackId,
@@ -294,7 +333,9 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
                 geminiReply.isPresent(),
                 finalKbTexts,
                 postgresPreferences,
-                true);
+                true,
+                intent.intentMode(),
+                actionNotes);
     }
 
     private List<String> buildPostgresPreferences(UUID consumerUserId, ConsumerContextResponse structured) {
@@ -442,7 +483,8 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         return combinedLower.contains("organic") ? FarmingType.ORGANIC : null;
     }
 
-    private String buildDeterministicReply(List<String> recalledTexts,
+    private String buildDeterministicReply(ProductSearchSupport.ShoppingIntent intent,
+                                           List<String> recalledTexts,
                                            List<String> kbTexts,
                                            List<String> postgresPreferences,
                                            List<PublicProductSummaryResponse> recommendations) {
@@ -454,16 +496,73 @@ public class ConsumerAssistantServiceImpl implements ConsumerAssistantService {
         } else if (!postgresPreferences.isEmpty()) {
             memoryLead = "Using your private PostgreSQL shopping history (" + postgresPreferences.getFirst() + ")";
         } else {
-            memoryLead = "Using your current marketplace query";
+            memoryLead = "Using live marketplace catalog truth";
         }
 
         if (recommendations.isEmpty()) {
+            if (intent.maxPrice() != null) {
+                return memoryLead + ", no in-stock items were found at or below INR "
+                        + intent.maxPrice().toPlainString() + " right now — try increasing your budget or clearing filters.";
+            }
             return memoryLead + ", no matching in-stock items were found right now — try clearing filters or checking back after farmers restock.";
         }
 
+        if ("COMPARE".equals(intent.intentMode()) && recommendations.size() >= 2) {
+            PublicProductSummaryResponse first = recommendations.get(0);
+            PublicProductSummaryResponse second = recommendations.get(1);
+            return String.format(
+                    "%s, here is a factual comparison: %s (INR %s/%s, %s, %s, %s) vs %s (INR %s/%s, %s, %s, %s). Review both cards below to add your choice manually.",
+                    memoryLead,
+                    first.name(), first.price(), first.unit(), first.stockStatus(), first.farmName(),
+                    first.organicVerified() ? "Organic Verified" : first.farmingType().name(),
+                    second.name(), second.price(), second.unit(), second.stockStatus(), second.farmName(),
+                    second.organicVerified() ? "Organic Verified" : second.farmingType().name());
+        }
+
+        if ("MEAL_BASKET".equals(intent.intentMode())) {
+            BigDecimal oneEachTotal = recommendations.stream()
+                    .map(PublicProductSummaryResponse::price)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            String itemsList = recommendations.stream()
+                    .map(p -> p.name() + " (INR " + p.price() + "/" + p.unit() + ")")
+                    .collect(Collectors.joining(", "));
+            return String.format(
+                    "%s, I assembled a basket idea of 1 unit each totaling INR %s across %s. Nothing is added to your cart automatically.",
+                    memoryLead, oneEachTotal.toPlainString(), itemsList);
+        }
+
+        if ("BUDGET".equals(intent.intentMode()) && intent.maxPrice() != null) {
+            String itemsList = recommendations.stream()
+                    .map(p -> p.name() + " at INR " + p.price() + "/" + p.unit())
+                    .collect(Collectors.joining(", "));
+            return String.format(
+                    "%s, here are in-stock picks within INR %s: %s.",
+                    memoryLead, intent.maxPrice().toPlainString(), itemsList);
+        }
+
         String names = recommendations.stream()
-                .map(PublicProductSummaryResponse::name)
+                .map(p -> p.name() + " (INR " + p.price() + "/" + p.unit() + " · " + p.farmName() + ")")
                 .collect(Collectors.joining(", "));
         return memoryLead + ", here are top fresh in-stock farm picks for you: " + names + ".";
+    }
+
+    private List<String> buildActionNotes(
+            ProductSearchSupport.ShoppingIntent intent,
+            boolean isSharedConsumerDatapack,
+            String datapackId) {
+        List<String> notes = new ArrayList<>();
+        notes.add("Suggestions use verified live catalog prices and stock; review and add items to cart manually.");
+        if (isSharedConsumerDatapack || datapackId.isBlank()) {
+            notes.add("Personal preferences stay private in PostgreSQL; shared Meko lookup uses anonymized knowledge base only.");
+        } else {
+            notes.add("Sanitized consumer context is isolated per-user with PII redaction.");
+        }
+        if (intent.maxPrice() != null) {
+            notes.add("Applied budget ceiling: INR " + intent.maxPrice().toPlainString());
+        }
+        if (intent.locationHint() != null) {
+            notes.add("Prioritized farms/products matching location: " + intent.locationHint());
+        }
+        return List.copyOf(notes);
     }
 }

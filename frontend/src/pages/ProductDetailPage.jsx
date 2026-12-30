@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, formatDateTime, resolveImageUrl } from '../api/client';
-import { canFetchConsumerRecommendations, getRelatedProducts } from '../api/productDiscovery';
+import {
+  canFetchConsumerRecommendations,
+  getProductAlternatives,
+  getRelatedProducts,
+} from '../api/productDiscovery';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
 import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
 import { isRequestCanceled } from '../utils/productSearch';
+import { recordRecentProduct } from '../utils/recentProducts';
 
 export default function ProductDetailPage() {
   const { id } = useParams();
@@ -19,6 +24,8 @@ export default function ProductDetailPage() {
   const [relatedItems, setRelatedItems] = useState([]);
   const [relatedLoading, setRelatedLoading] = useState(true);
   const [relatedError, setRelatedError] = useState('');
+  const [alternativeItems, setAlternativeItems] = useState([]);
+  const [alternativesLoading, setAlternativesLoading] = useState(false);
   const [activeImage, setActiveImage] = useState('');
   const [quantity, setQuantity] = useState('1');
   const [loading, setLoading] = useState(true);
@@ -55,6 +62,12 @@ export default function ProductDetailPage() {
   }, [id]);
 
   useEffect(() => {
+    if (product?.id) {
+      recordRecentProduct(product, user?.id);
+    }
+  }, [product, user?.id]);
+
+  useEffect(() => {
     const controller = new AbortController();
     setRelatedItems([]);
     setRelatedLoading(true);
@@ -75,6 +88,29 @@ export default function ProductDetailPage() {
 
     return () => controller.abort();
   }, [id]);
+
+  useEffect(() => {
+    if (!product?.id || product.stockStatus !== 'OUT_OF_STOCK') {
+      setAlternativeItems([]);
+      setAlternativesLoading(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setAlternativesLoading(true);
+    getProductAlternatives(product.id, 4, { signal: controller.signal })
+      .then((items) => setAlternativeItems(items))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setAlternativeItems([]);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setAlternativesLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [product]);
 
   const handleAddToCart = async (e) => {
     e.preventDefault();
@@ -255,6 +291,21 @@ export default function ProductDetailPage() {
           ) : null}
         </div>
       </div>
+
+      {product.stockStatus === 'OUT_OF_STOCK' && (
+        <ProductDiscoveryShelf
+          headingId="alternatives-products-heading"
+          title="In-Stock Alternatives"
+          subtitle="This harvest is currently out of stock. Explore similar in-stock produce from verified farms."
+          items={alternativeItems}
+          loading={alternativesLoading}
+          loadingText="Finding in-stock alternatives..."
+          emptyText="No in-stock substitutes found in this category right now."
+          isConsumer={isConsumer}
+          onAddToCart={handleQuickAddToCart}
+          onAddToWishlist={handleQuickSaveWishlist}
+        />
+      )}
 
       <section className="card">
         <div className="card-header">

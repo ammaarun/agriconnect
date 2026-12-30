@@ -4,6 +4,13 @@ import { useCart } from '../context/CartContext';
 import FormField from '../components/FormField';
 import ProductCard from '../components/ProductCard';
 
+const QUICK_SHOPPING_PROMPTS = [
+  'Suggest items for a fresh dinner basket',
+  'Show organic vegetables under 200 rupees',
+  'Find available produce from local farms',
+  'Compare tomatoes and spinach options',
+];
+
 export default function ConsumerAssistantPage() {
   const { addToCart, addToWishlist } = useCart();
   const [prompt, setPrompt] = useState('');
@@ -236,6 +243,23 @@ export default function ConsumerAssistantPage() {
 
       <section className="card">
         <form onSubmit={handleAsk} className="form-stack">
+          <div>
+            <div style={{ fontSize: '0.84rem', fontWeight: 700, marginBottom: '0.45rem', color: 'var(--color-text-muted)' }}>
+              Quick Shopping Intents
+            </div>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {QUICK_SHOPPING_PROMPTS.map((sample) => (
+                <button
+                  key={sample}
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => setPrompt(sample)}
+                >
+                  {sample}
+                </button>
+              ))}
+            </div>
+          </div>
           <FormField
             label="What are you looking for today?"
             name="prompt"
@@ -264,11 +288,22 @@ export default function ConsumerAssistantPage() {
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.5rem' }}>
               <strong>Assistant Recommendation</strong>
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                {result.detectedIntent && <span className="badge badge-blue">Intent: {result.detectedIntent}</span>}
                 {result.piiSanitized && <span className="badge badge-green">PII Sanitized</span>}
                 <span className="badge badge-green">Meko Datapack: {result.datapackId}</span>
               </div>
             </div>
             <p style={{ marginBottom: '0.75rem' }}>{result.reply}</p>
+            {result.actionNotes?.length > 0 && (
+              <div style={{ fontSize: '0.84rem', color: 'var(--color-text-muted)', marginBottom: '0.6rem' }}>
+                <strong>Grounding &amp; Safety Notes:</strong>
+                <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.1rem' }}>
+                  {result.actionNotes.map((note, idx) => (
+                    <li key={idx}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {result.memorySaved && (
               <div className="alert alert-success" style={{ marginBottom: '0.6rem' }}>
                 Saved to Meko memory: {result.memorySaved}

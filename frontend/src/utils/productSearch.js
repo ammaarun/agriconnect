@@ -108,6 +108,7 @@ export function hasActiveCatalogFilters(filters) {
       filters.minPrice ||
       filters.maxPrice ||
       filters.farmingType ||
-      filters.inStockOnly
+      filters.inStockOnly ||
+      filters.location
   );
 }

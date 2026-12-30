@@ -1,8 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { extractApiError, formatCurrency, resolveImageUrl } from '../api/client';
+import { getSmartCartSuggestions } from '../api/consumerIntelligence';
+import { canFetchConsumerRecommendations } from '../api/productDiscovery';
+import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
+import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
+import { isRequestCanceled } from '../utils/productSearch';
 
 function CartItemCard({ item, busy, onUpdateQty, onRemove }) {
   const [qtyDraft, setQtyDraft] = useState(String(item.quantity));
@@ -123,10 +128,59 @@ function CartItemCard({ item, busy, onUpdateQty, onRemove }) {
 }
 
 export default function CartPage() {
-  const { cart, updateCartItem, removeCartItem, clearCart } = useCart();
+  const { user, isAuthenticated } = useAuth();
+  const { cart, addToCart, addToWishlist, updateCartItem, removeCartItem, clearCart } = useCart();
+  const isConsumer = canFetchConsumerRecommendations(user, isAuthenticated);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [busyId, setBusyId] = useState(null);
+  const [suggestions, setSuggestions] = useState([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!isConsumer || !cart.items?.length) {
+      setSuggestions([]);
+      setSuggestionsLoading(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSuggestionsLoading(true);
+    getSmartCartSuggestions(4, { signal: controller.signal })
+      .then((items) => setSuggestions(items))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          setSuggestions([]);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setSuggestionsLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [isConsumer, cart.items]);
+
+  const handleAddSuggestedToCart = async (productId) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await addToCart(productId, 1);
+      setStatusMsg('Added suggested produce to your cart.');
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not add item to cart.').message);
+    }
+  };
+
+  const handleSaveSuggestedToWishlist = async (productId) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await addToWishlist(productId);
+      setStatusMsg('Saved suggested produce to your wishlist.');
+    } catch (err) {
+      setErrorMsg(extractApiError(err, 'Could not save item to wishlist.').message);
+    }
+  };
 
   const handleQtyChange = async (productId, newQty) => {
     setErrorMsg('');
@@ -226,6 +280,21 @@ export default function CartPage() {
             </Link>
           </aside>
         </div>
+      )}
+
+      {isConsumer && cart.items?.length > 0 && (
+        <ProductDiscoveryShelf
+          headingId="cart-smart-suggestions-heading"
+          title="Smart Replacements &amp; Complementary Picks"
+          subtitle="In-stock alternatives for unavailable items and complementary seasonal produce (added only when you click + Cart)."
+          items={suggestions}
+          loading={suggestionsLoading}
+          loadingText="Finding smart basket suggestions..."
+          hideWhenEmpty={true}
+          isConsumer={isConsumer}
+          onAddToCart={handleAddSuggestedToCart}
+          onAddToWishlist={handleSaveSuggestedToWishlist}
+        />
       )}
     </div>
   );

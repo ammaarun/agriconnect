@@ -60,6 +60,26 @@ class ProductSearchSupportUnitTest {
         assertThat(noMatch.score()).isZero();
     }
 
+    @Test
+    void extractShoppingIntentParsesBudgetFarmingLocationAndModeSafely() {
+        ProductSearchSupport.ShoppingIntent budget =
+                ProductSearchSupport.extractShoppingIntent("Fresh organic vegetables under 200 rupees");
+        assertThat(budget.intentMode()).isEqualTo("BUDGET");
+        assertThat(budget.maxPrice()).isEqualByComparingTo("200");
+        assertThat(budget.farmingType()).isEqualTo(FarmingType.ORGANIC);
+        assertThat(budget.tokens()).containsExactly("organic", "vegetables");
+
+        ProductSearchSupport.ShoppingIntent nearby =
+                ProductSearchSupport.extractShoppingIntent("Compare tomatoes and spinach from Nashik farms");
+        assertThat(nearby.intentMode()).isEqualTo("COMPARE");
+        assertThat(nearby.locationHint()).isEqualTo("nashik");
+        assertThat(nearby.tokens()).contains("tomatoes", "spinach");
+
+        ProductSearchSupport.ShoppingIntent basket =
+                ProductSearchSupport.extractShoppingIntent("Suggest items for a dinner basket");
+        assertThat(basket.intentMode()).isEqualTo("MEAL_BASKET");
+    }
+
     private Product product(String name, String description, String categoryName,
                             FarmingType farmingType, boolean organicVerified) {
         Category cat = new Category();

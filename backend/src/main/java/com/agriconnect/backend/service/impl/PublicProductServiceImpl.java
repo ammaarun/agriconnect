@@ -30,6 +30,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -66,12 +67,36 @@ public class PublicProductServiceImpl implements PublicProductService {
             BigDecimal maxPrice,
             FarmingType farmingType,
             Boolean inStockOnly,
+            String location,
             int page,
             int size,
             String sortBy,
             String sortDir) {
         String normalizedSearch = ProductSearchSupport.normalizeAndValidateSearch(search);
         validatePriceRange(minPrice, maxPrice);
+        String explicitLocation = (location != null && !location.isBlank()) ? location.trim() : null;
+
+        ProductSearchSupport.ShoppingIntent intent = normalizedSearch != null
+                ? ProductSearchSupport.extractShoppingIntent(normalizedSearch)
+                : null;
+        boolean hasStructuredNl = intent != null && (intent.minPrice() != null
+                || intent.maxPrice() != null
+                || intent.inStockOnly() != null
+                || intent.locationHint() != null);
+
+        String effectiveSearch = hasStructuredNl ? intent.cleanedQuery() : normalizedSearch;
+        BigDecimal effectiveMinPrice = minPrice != null ? minPrice : (hasStructuredNl ? intent.minPrice() : null);
+        BigDecimal effectiveMaxPrice = maxPrice != null ? maxPrice : (hasStructuredNl ? intent.maxPrice() : null);
+        FarmingType effectiveFarmingType = farmingType != null ? farmingType : (hasStructuredNl ? intent.farmingType() : null);
+        Boolean effectiveInStockOnly = Boolean.TRUE.equals(inStockOnly)
+                ? Boolean.TRUE
+                : (hasStructuredNl ? intent.inStockOnly() : inStockOnly);
+        String effectiveLocation = explicitLocation != null ? explicitLocation : (hasStructuredNl ? intent.locationHint() : null);
+
+        if (effectiveMinPrice != null && effectiveMaxPrice != null && effectiveMinPrice.compareTo(effectiveMaxPrice) > 0) {
+            effectiveMinPrice = minPrice;
+            effectiveMaxPrice = maxPrice;
+        }
 
         Pageable requestedPageable = PaginationUtil.createPageable(
                 page, size, sortBy, sortDir,
@@ -79,25 +104,34 @@ public class PublicProductServiceImpl implements PublicProductService {
 
         String effectiveSortField = (sortBy == null || sortBy.isBlank()) ? "createdAt" : sortBy.trim();
         boolean ascending = sortDir != null && sortDir.trim().equalsIgnoreCase("asc");
-        List<String> tokens = ProductSearchSupport.tokenize(normalizedSearch);
+        List<String> tokens = ProductSearchSupport.tokenize(effectiveSearch);
 
         if ("relevance".equals(effectiveSortField) || "popularity".equals(effectiveSortField)) {
             Page<Product> rankedPage = browseWithApplicationRanking(
-                    normalizedSearch, tokens, categoryId, categorySlug, minPrice, maxPrice,
-                    farmingType, inStockOnly, requestedPageable, effectiveSortField, ascending);
+                    effectiveSearch, tokens, categoryId, categorySlug, effectiveMinPrice, effectiveMaxPrice,
+                    effectiveFarmingType, effectiveInStockOnly, effectiveLocation,
+                    requestedPageable, effectiveSortField, ascending);
             return mapPageResponse(rankedPage);
         }
 
         Page<Product> result = productRepository.findAll(
                 ProductSpecifications.publicCatalog(
-                        normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
+                        effectiveSearch, categoryId, categorySlug, effectiveMinPrice, effectiveMaxPrice,
+                        effectiveFarmingType, effectiveInStockOnly, effectiveLocation),
                 requestedPageable);
 
-        if (result.isEmpty() && normalizedSearch != null
-                && normalizedSearch.length() >= 3 && requestedPageable.getPageNumber() == 0) {
+        if (result.isEmpty() && effectiveSearch != null
+                && effectiveSearch.length() >= 3 && requestedPageable.getPageNumber() == 0) {
+            BigDecimal finalMin = effectiveMinPrice;
+            BigDecimal finalMax = effectiveMaxPrice;
             List<ScoredProduct> fuzzy = activitySupport.findBoundedFuzzyMatches(
-                    categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
-                    normalizedSearch, tokens);
+                    categoryId, categorySlug, finalMin, finalMax, effectiveFarmingType, effectiveInStockOnly,
+                    effectiveSearch, tokens);
+            if (effectiveLocation != null) {
+                fuzzy = fuzzy.stream()
+                        .filter(item -> matchesLocation(item.product(), effectiveLocation))
+                        .toList();
+            }
             if (!fuzzy.isEmpty()) {
                 Comparator<Product> comparator = buildStandardFieldComparator(effectiveSortField, ascending);
                 List<Product> sorted = fuzzy.stream()
@@ -120,12 +154,13 @@ public class PublicProductServiceImpl implements PublicProductService {
             BigDecimal maxPrice,
             FarmingType farmingType,
             Boolean inStockOnly,
+            String location,
             Pageable requestedPageable,
             String sortField,
             boolean ascending) {
         List<Product> directCandidates = productRepository.findAll(
                 ProductSpecifications.publicCatalog(
-                        normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly),
+                        normalizedSearch, categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly, location),
                 PageRequest.of(0, RANKED_CANDIDATE_CAP, Sort.by(Sort.Direction.DESC, "createdAt")))
                 .getContent();
 
@@ -135,6 +170,9 @@ public class PublicProductServiceImpl implements PublicProductService {
                 scored = activitySupport.findBoundedFuzzyMatches(
                         categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
                         normalizedSearch, tokens);
+                if (location != null) {
+                    scored = scored.stream().filter(item -> matchesLocation(item.product(), location)).toList();
+                }
             } else if (normalizedSearch != null) {
                 scored = directCandidates.stream()
                         .map(p -> new ScoredProduct(p, ProductSearchSupport.scoreProduct(p, normalizedSearch, tokens, false)))
@@ -164,9 +202,13 @@ public class PublicProductServiceImpl implements PublicProductService {
         // Popularity sorting with strict k-anonymity suppression + deterministic catalog fallback
         List<Product> baseCandidates = directCandidates;
         if (normalizedSearch != null && baseCandidates.isEmpty() && normalizedSearch.length() >= 3) {
-            baseCandidates = activitySupport.findBoundedFuzzyMatches(
+            List<ScoredProduct> fuzzy = activitySupport.findBoundedFuzzyMatches(
                     categoryId, categorySlug, minPrice, maxPrice, farmingType, inStockOnly,
-                    normalizedSearch, tokens).stream()
+                    normalizedSearch, tokens);
+            if (location != null) {
+                fuzzy = fuzzy.stream().filter(item -> matchesLocation(item.product(), location)).toList();
+            }
+            baseCandidates = fuzzy.stream()
                     .map(ScoredProduct::product)
                     .toList();
         }
@@ -186,6 +228,18 @@ public class PublicProductServiceImpl implements PublicProductService {
 
         List<Product> sorted = baseCandidates.stream().sorted(popComp).toList();
         return slicePage(sorted, requestedPageable);
+    }
+
+    private boolean matchesLocation(Product product, String location) {
+        if (location == null || location.isBlank()) {
+            return true;
+        }
+        String needle = location.trim().toLowerCase(Locale.ROOT);
+        String loc = product.getLocation() != null ? product.getLocation().toLowerCase(Locale.ROOT) : "";
+        String city = product.getFarmer().getCity() != null ? product.getFarmer().getCity().toLowerCase(Locale.ROOT) : "";
+        String state = product.getFarmer().getState() != null ? product.getFarmer().getState().toLowerCase(Locale.ROOT) : "";
+        String farm = product.getFarmer().getFarmName() != null ? product.getFarmer().getFarmName().toLowerCase(Locale.ROOT) : "";
+        return loc.contains(needle) || city.contains(needle) || state.contains(needle) || farm.contains(needle);
     }
 
     private Page<Product> slicePage(List<Product> sorted, Pageable pageable) {

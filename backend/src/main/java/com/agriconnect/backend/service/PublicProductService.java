@@ -10,6 +10,23 @@ import java.util.UUID;
 
 public interface PublicProductService {
 
+    default PageResponse<PublicProductSummaryResponse> browseProducts(
+            String search,
+            UUID categoryId,
+            String categorySlug,
+            BigDecimal minPrice,
+            BigDecimal maxPrice,
+            FarmingType farmingType,
+            Boolean inStockOnly,
+            int page,
+            int size,
+            String sortBy,
+            String sortDir) {
+        return browseProducts(
+                search, categoryId, categorySlug, minPrice, maxPrice,
+                farmingType, inStockOnly, null, page, size, sortBy, sortDir);
+    }
+
     PageResponse<PublicProductSummaryResponse> browseProducts(
             String search,
             UUID categoryId,
@@ -18,6 +35,7 @@ public interface PublicProductService {
             BigDecimal maxPrice,
             FarmingType farmingType,
             Boolean inStockOnly,
+            String location,
             int page,
             int size,
             String sortBy,

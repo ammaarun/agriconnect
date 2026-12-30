@@ -5,6 +5,7 @@ import com.agriconnect.backend.enums.FarmingType;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -31,6 +32,27 @@ public interface CartItemRepository extends JpaRepository<CartItem, UUID> {
     void deleteByCartId(UUID cartId);
 
     long countByCartUserId(UUID userId);
+
+    @EntityGraph(attributePaths = {"product", "product.farmer", "product.farmer.user", "product.category"})
+    List<CartItem> findByCartUserIdOrderByCreatedAtAsc(UUID userId);
+
+    @Query("""
+            SELECT DISTINCT c.name
+            FROM CartItem ci
+            JOIN ci.cart ct
+            JOIN ci.product p
+            JOIN p.category c
+            WHERE ct.user.id = :userId
+            """)
+    List<String> findPreferredCategoryNamesByUserId(@Param("userId") UUID userId);
+
+    @Query("""
+            SELECT ci.product.id
+            FROM CartItem ci
+            JOIN ci.cart ct
+            WHERE ct.user.id = :userId
+            """)
+    List<UUID> findProductIdsByUserId(@Param("userId") UUID userId);
 
     @Query("""
             SELECT c.name AS categoryName,

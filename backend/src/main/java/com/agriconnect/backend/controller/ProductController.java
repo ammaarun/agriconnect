@@ -1,6 +1,7 @@
 package com.agriconnect.backend.controller;
 
 import com.agriconnect.backend.dto.PageResponse;
+import com.agriconnect.backend.dto.ProductComparisonResponse;
 import com.agriconnect.backend.dto.ProductRecommendationResponse;
 import com.agriconnect.backend.dto.ProductReviewsSummaryResponse;
 import com.agriconnect.backend.dto.ProductSearchSuggestionsResponse;
@@ -47,13 +48,19 @@ public class ProductController {
             @RequestParam(required = false) BigDecimal maxPrice,
             @RequestParam(required = false) FarmingType farmingType,
             @RequestParam(required = false) Boolean inStockOnly,
+            @RequestParam(required = false) String location,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(defaultValue = "createdAt") String sortBy,
             @RequestParam(defaultValue = "desc") String sortDir) {
         return publicProductService.browseProducts(
                 search, categoryId, categorySlug, minPrice, maxPrice,
-                farmingType, inStockOnly, page, size, sortBy, sortDir);
+                farmingType, inStockOnly, location, page, size, sortBy, sortDir);
+    }
+
+    @GetMapping("/compare")
+    public ProductComparisonResponse compareProducts(@RequestParam List<UUID> ids) {
+        return productIntelligenceService.compareProducts(ids);
     }
 
     @GetMapping("/suggestions")
@@ -79,6 +86,13 @@ public class ProductController {
             @PathVariable UUID id,
             @RequestParam(defaultValue = "4") int limit) {
         return productIntelligenceService.getRelatedProducts(id, limit);
+    }
+
+    @GetMapping("/{id}/alternatives")
+    public List<ProductRecommendationResponse> getProductAlternatives(
+            @PathVariable UUID id,
+            @RequestParam(defaultValue = "4") int limit) {
+        return productIntelligenceService.getProductAlternatives(id, limit);
     }
 
     @GetMapping("/{id}/reviews")

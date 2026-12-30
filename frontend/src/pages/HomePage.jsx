@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import apiClient, { extractApiError, formatCurrency, resolveImageUrl } from '../api/client';
 import {
   canFetchConsumerRecommendations,
+  compareProducts,
   getConsumerRecommendations,
   getProductSuggestions,
   getTrendingProducts,
@@ -10,8 +11,14 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
 import ProductCard from '../components/ProductCard';
+import ProductComparisonPanel from '../components/ProductComparisonPanel';
 import ProductDiscoveryShelf from '../components/ProductDiscoveryShelf';
 import StatusBadge from '../components/StatusBadge';
+import {
+  canCompareProducts,
+  MAX_COMPARE_ITEMS,
+  toggleCompareSelection,
+} from '../utils/productComparison';
 import {
   buildSuggestionItems,
   CATALOG_SORT_OPTIONS,
@@ -41,13 +48,18 @@ export default function HomePage() {
   const searchInputRef = useRef(null);
   const lastFetchedSuggestionQueryRef = useRef('');
 
-  const initialCategorySlug = searchParams.get('category') || '';
+  const initialCategorySlug = searchParams.get('category') || searchParams.get('categorySlug') || '';
 
   const [categories, setCategories] = useState([]);
   const [productsPage, setProductsPage] = useState({ content: [], page: 0, totalPages: 0, totalElements: 0 });
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  const [compareSelection, setCompareSelection] = useState([]);
+  const [comparisonData, setComparisonData] = useState(null);
+  const [comparisonLoading, setComparisonLoading] = useState(false);
+  const [comparisonError, setComparisonError] = useState('');
 
   const [searchInput, setSearchInput] = useState('');
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
@@ -71,6 +83,7 @@ export default function HomePage() {
     maxPrice: '',
     farmingType: '',
     inStockOnly: false,
+    location: '',
     sortBy: 'createdAt',
     sortDir: 'desc',
     page: 0,
@@ -222,6 +235,7 @@ export default function HomePage() {
       if (filters.maxPrice) params.maxPrice = filters.maxPrice;
       if (filters.farmingType) params.farmingType = filters.farmingType;
       if (filters.inStockOnly) params.inStockOnly = true;
+      if (filters.location && filters.location.trim()) params.location = filters.location.trim();
 
       const { data } = await apiClient.get('/products', { params, signal });
       setProductsPage(data);
@@ -290,6 +304,7 @@ export default function HomePage() {
       maxPrice: '',
       farmingType: '',
       inStockOnly: false,
+      location: '',
       page: 0,
     }));
     if (searchParams.has('category')) {
@@ -365,6 +380,42 @@ export default function HomePage() {
     } catch (err) {
       setErrorMsg(extractApiError(err, 'Unable to save item to wishlist.').message);
     }
+  };
+
+  const handleToggleCompare = (product) => {
+    const res = toggleCompareSelection(compareSelection, product);
+    if (res.limitReached) {
+      setErrorMsg(`You can compare up to ${MAX_COMPARE_ITEMS} products at a time.`);
+      return;
+    }
+    setErrorMsg('');
+    setCompareSelection(res.items);
+    if (res.items.length < 2) {
+      setComparisonData(null);
+      setComparisonError('');
+    }
+  };
+
+  const handleRunComparison = async () => {
+    if (!canCompareProducts(compareSelection)) {
+      return;
+    }
+    setComparisonLoading(true);
+    setComparisonError('');
+    try {
+      const data = await compareProducts(compareSelection.map((item) => item.id));
+      setComparisonData(data);
+    } catch (err) {
+      setComparisonError(extractApiError(err, 'Could not compare selected products.').message);
+    } finally {
+      setComparisonLoading(false);
+    }
+  };
+
+  const handleClearComparison = () => {
+    setCompareSelection([]);
+    setComparisonData(null);
+    setComparisonError('');
   };
 
   return (
@@ -586,6 +637,17 @@ export default function HomePage() {
               onChange={(e) => setFilters((prev) => ({ ...prev, maxPrice: e.target.value, page: 0 }))}
             />
           </label>
+          <label style={{ fontSize: '0.88rem', fontWeight: 600 }}>
+            Location:{' '}
+            <input
+              type="text"
+              placeholder="City or state"
+              className="form-input"
+              style={{ width: '140px', display: 'inline-block' }}
+              value={filters.location}
+              onChange={(e) => setFilters((prev) => ({ ...prev, location: e.target.value, page: 0 }))}
+            />
+          </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.9rem', fontWeight: 600 }}>
             <input
               type="checkbox"
@@ -595,6 +657,10 @@ export default function HomePage() {
             In stock only
           </label>
         </div>
+
+        <p className="smart-search-hint">
+          Try natural phrases like &ldquo;organic vegetables under 200 rupees&rdquo; or filter by farm city/state.
+        </p>
 
         <div className="chip-row" role="group" aria-label="Filter by category">
           <button
@@ -636,6 +702,44 @@ export default function HomePage() {
           : ''}
       </div>
 
+      {compareSelection.length > 0 && (
+        <section className="card compare-tray" aria-label="Product comparison selection">
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+            <strong>Compare ({compareSelection.length}/{MAX_COMPARE_ITEMS}):</strong>
+            {compareSelection.map((item) => (
+              <span key={item.id} className="badge badge-neutral">
+                {item.name}
+              </span>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!canCompareProducts(compareSelection) || comparisonLoading}
+              onClick={handleRunComparison}
+            >
+              {comparisonLoading ? 'Comparing...' : 'Compare Now'}
+            </button>
+            <button type="button" className="btn btn-outline btn-sm" onClick={handleClearComparison}>
+              Clear
+            </button>
+          </div>
+        </section>
+      )}
+
+      <ProductComparisonPanel
+        comparison={comparisonData}
+        loading={comparisonLoading}
+        errorMsg={comparisonError}
+        isConsumer={isConsumer}
+        onAddToCart={handleAddToCart}
+        onClose={() => {
+          setComparisonData(null);
+          setComparisonError('');
+        }}
+      />
+
       {loading ? (
         <p role="status">Loading fresh produce...</p>
       ) : productsPage.content.length === 0 ? (
@@ -659,6 +763,8 @@ export default function HomePage() {
                 isConsumer={isConsumer}
                 onAddToCart={handleAddToCart}
                 onAddToWishlist={handleAddToWishlist}
+                selectedForCompare={compareSelection.some((item) => String(item.id) === String(product.id))}
+                onToggleCompare={handleToggleCompare}
               />
             ))}
           </div>

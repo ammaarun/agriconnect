@@ -1807,3 +1807,63 @@
   flex-wrap: wrap;
   gap: 0.5rem;
 }
+
+/* ===== Consumer Phase 24 Discovery & Comparison ===== */
+.smart-search-hint {
+  margin: 0 0 0.75rem;
+  font-size: 0.84rem;
+  color: var(--color-text-muted);
+}
+
+.compare-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  background: var(--color-green-50);
+  border: 1px solid var(--color-green-200, var(--color-border));
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.85rem;
+}
+
+.compare-item-card {
+  min-width: 0;
+}
+
+.compare-facts-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.compare-facts-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-top: 1px solid var(--color-surface-muted);
+  padding-top: 0.3rem;
+}
+
+.compare-facts-list dt {
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.compare-facts-list dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .compare-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

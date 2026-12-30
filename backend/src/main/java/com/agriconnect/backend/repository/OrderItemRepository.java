@@ -70,6 +70,38 @@ public interface OrderItemRepository extends JpaRepository<OrderItem, UUID> {
         Instant getLastOrderAt();
     }
 
+    interface ConsumerCategoryPurchaseRow {
+        UUID getCategoryId();
+
+        String getCategoryName();
+
+        String getCategorySlug();
+
+        long getOrderCount();
+
+        BigDecimal getTotalQuantity();
+
+        BigDecimal getTotalSpent();
+    }
+
+    interface ConsumerProductFrequencyRow {
+        UUID getProductId();
+
+        String getProductName();
+
+        String getCategoryName();
+
+        MeasurementUnit getUnit();
+
+        long getOrderCount();
+
+        BigDecimal getTotalQuantity();
+
+        BigDecimal getTotalSpent();
+
+        Instant getLastOrderedAt();
+    }
+
     interface ProductSalesWindowRow {
         UUID getProductId();
 
@@ -225,4 +257,53 @@ public interface OrderItemRepository extends JpaRepository<OrderItem, UUID> {
             @Param("excludedOrderStatus") OrderStatus excludedOrderStatus,
             @Param("excludedFarmerOrderStatuses") Collection<FarmerOrderStatus> excludedFarmerOrderStatuses,
             @Param("zeroAmount") BigDecimal zeroAmount);
+
+    @Query("""
+            SELECT c.id AS categoryId,
+                   c.name AS categoryName,
+                   c.slug AS categorySlug,
+                   COUNT(DISTINCT o.id) AS orderCount,
+                   COALESCE(SUM(oi.quantity), 0) AS totalQuantity,
+                   COALESCE(SUM(oi.lineTotal), 0) AS totalSpent
+            FROM OrderItem oi
+            JOIN oi.farmerOrder fo
+            JOIN fo.order o
+            JOIN oi.product p
+            JOIN p.category c
+            WHERE o.user.id = :userId
+              AND o.status <> :excludedOrderStatus
+              AND fo.status NOT IN :excludedFarmerOrderStatuses
+            GROUP BY c.id, c.name, c.slug
+            ORDER BY COUNT(DISTINCT o.id) DESC, COALESCE(SUM(oi.lineTotal), 0) DESC, c.name ASC
+            """)
+    List<ConsumerCategoryPurchaseRow> findConsumerCategoryPurchases(
+            @Param("userId") UUID userId,
+            @Param("excludedOrderStatus") OrderStatus excludedOrderStatus,
+            @Param("excludedFarmerOrderStatuses") Collection<FarmerOrderStatus> excludedFarmerOrderStatuses);
+
+    @Query("""
+            SELECT p.id AS productId,
+                   p.name AS productName,
+                   c.name AS categoryName,
+                   p.unit AS unit,
+                   COUNT(DISTINCT o.id) AS orderCount,
+                   COALESCE(SUM(oi.quantity), 0) AS totalQuantity,
+                   COALESCE(SUM(oi.lineTotal), 0) AS totalSpent,
+                   MAX(o.createdAt) AS lastOrderedAt
+            FROM OrderItem oi
+            JOIN oi.farmerOrder fo
+            JOIN fo.order o
+            JOIN oi.product p
+            JOIN p.category c
+            WHERE o.user.id = :userId
+              AND o.status <> :excludedOrderStatus
+              AND fo.status NOT IN :excludedFarmerOrderStatuses
+            GROUP BY p.id, p.name, c.name, p.unit
+            ORDER BY COUNT(DISTINCT o.id) DESC, MAX(o.createdAt) DESC, p.name ASC
+            """)
+    List<ConsumerProductFrequencyRow> findConsumerFrequentProducts(
+            @Param("userId") UUID userId,
+            @Param("excludedOrderStatus") OrderStatus excludedOrderStatus,
+            @Param("excludedFarmerOrderStatuses") Collection<FarmerOrderStatus> excludedFarmerOrderStatuses,
+            Pageable pageable);
 }

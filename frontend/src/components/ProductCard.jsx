@@ -10,6 +10,8 @@ export default function ProductCard({
   isConsumer,
   recommendationReason = null,
   recommendationBadge = null,
+  selectedForCompare = false,
+  onToggleCompare = null,
 }) {
   const imageSrc = resolveImageUrl(product.primaryImageUrl);
   const purchasable = product.stockStatus !== 'OUT_OF_STOCK';
@@ -65,6 +67,17 @@ export default function ProductCard({
             <Link to={`/products/${product.id}`} className="btn btn-outline btn-sm" style={{ flex: 1 }}>
               View
             </Link>
+            {onToggleCompare && (
+              <button
+                type="button"
+                className={`btn btn-sm ${selectedForCompare ? 'btn-accent' : 'btn-outline'}`}
+                aria-pressed={selectedForCompare}
+                aria-label={`${selectedForCompare ? 'Remove' : 'Add'} ${product.name} ${selectedForCompare ? 'from' : 'to'} comparison`}
+                onClick={() => onToggleCompare(product)}
+              >
+                {selectedForCompare ? 'Compared' : 'Compare'}
+              </button>
+            )}
             {isConsumer && (
               <>
                 <button

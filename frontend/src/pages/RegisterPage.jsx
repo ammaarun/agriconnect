@@ -2,7 +2,10 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { extractApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useBackendWarmup } from '../hooks/useBackendWarmup';
+import { BACKEND_WARMUP_STATUS } from '../utils/backendWarmup';
 import FormField from '../components/FormField';
+import ServerConnectionBanner from '../components/ServerConnectionBanner';
 
 const INITIAL_CONSUMER = {
   fullName: '',
@@ -27,6 +30,12 @@ const INITIAL_FARMER = {
 
 export default function RegisterPage() {
   const { registerConsumer, registerFarmer } = useAuth();
+  const {
+    status: serverStatus,
+    message: serverMessage,
+    retry: retryServerCheck,
+    invalidate: invalidateServerWarmup,
+  } = useBackendWarmup();
   const [accountType, setAccountType] = useState('CONSUMER');
   const [consumerForm, setConsumerForm] = useState(INITIAL_CONSUMER);
   const [farmerForm, setFarmerForm] = useState(INITIAL_FARMER);
@@ -35,6 +44,7 @@ export default function RegisterPage() {
   const [successMsg, setSuccessMsg] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const isServerReady = serverStatus === BACKEND_WARMUP_STATUS.READY;
   const form = accountType === 'CONSUMER' ? consumerForm : farmerForm;
 
   const updateField = (name, value) => {
@@ -47,6 +57,10 @@ export default function RegisterPage() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!isServerReady || submitting) {
+      return;
+    }
+
     setErrorMsg('');
     setFieldErrors({});
     setSuccessMsg('');
@@ -75,6 +89,10 @@ export default function RegisterPage() {
       if (accountType === 'CONSUMER') setConsumerForm(INITIAL_CONSUMER);
       else setFarmerForm(INITIAL_FARMER);
     } catch (err) {
+      if (err?.code === 'ECONNABORTED' || !err?.response) {
+        invalidateServerWarmup();
+        retryServerCheck();
+      }
       const parsed = extractApiError(err, 'Registration failed. Please check the highlighted fields.');
       setErrorMsg(parsed.message);
       setFieldErrors(parsed.fieldErrors);
@@ -119,6 +137,13 @@ export default function RegisterPage() {
             Farmer Account
           </button>
         </div>
+
+        <ServerConnectionBanner
+          status={serverStatus}
+          message={serverMessage}
+          readyMessage="Server is ready. You can create your account."
+          onRetry={retryServerCheck}
+        />
 
         {successMsg && (
           <div className="alert alert-success" role="status" aria-live="polite">
@@ -258,12 +283,16 @@ export default function RegisterPage() {
             </>
           )}
 
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
+          <button type="submit" className="btn btn-primary" disabled={!isServerReady || submitting}>
             {submitting
               ? 'Creating account...'
-              : accountType === 'CONSUMER'
-                ? 'Register as Consumer'
-                : 'Register as Farmer'}
+              : !isServerReady
+                ? serverStatus === BACKEND_WARMUP_STATUS.UNAVAILABLE
+                  ? 'Server Unavailable'
+                  : 'Waiting for server...'
+                : accountType === 'CONSUMER'
+                  ? 'Register as Consumer'
+                  : 'Register as Farmer'}
           </button>
         </form>
       </div>

@@ -1867,3 +1867,35 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ===== Server Pre-Warming Banner ===== */
+.server-status-banner {
+  min-width: 0;
+}
+
+.server-status-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.server-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.server-status-text {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.server-progress {
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 999px;
+  accent-color: var(--color-orange-600);
+}

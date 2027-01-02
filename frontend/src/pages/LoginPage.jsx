@@ -1,11 +1,20 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import apiClient, { extractApiError } from '../api/client';
+import { extractApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useBackendWarmup } from '../hooks/useBackendWarmup';
+import { BACKEND_WARMUP_STATUS } from '../utils/backendWarmup';
 import FormField from '../components/FormField';
+import ServerConnectionBanner from '../components/ServerConnectionBanner';
 
 export default function LoginPage() {
   const { login } = useAuth();
+  const {
+    status: serverStatus,
+    message: serverMessage,
+    retry: retryServerCheck,
+    invalidate: invalidateServerWarmup,
+  } = useBackendWarmup();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -15,8 +24,14 @@ export default function LoginPage() {
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
 
+  const isServerReady = serverStatus === BACKEND_WARMUP_STATUS.READY;
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!isServerReady || submitting) {
+      return;
+    }
+
     setErrorMsg('');
     setFieldErrors({});
     setSubmitting(true);
@@ -34,6 +49,10 @@ export default function LoginPage() {
         navigate('/consumer/dashboard', { replace: true });
       }
     } catch (err) {
+      if (err?.code === 'ECONNABORTED' || !err?.response) {
+        invalidateServerWarmup();
+        retryServerCheck();
+      }
       const parsed = extractApiError(err, 'Invalid email or password.');
       setErrorMsg(parsed.message);
       setFieldErrors(parsed.fieldErrors);
@@ -42,6 +61,14 @@ export default function LoginPage() {
     }
   };
 
+  const submitLabel = submitting
+    ? 'Signing in...'
+    : !isServerReady
+      ? serverStatus === BACKEND_WARMUP_STATUS.UNAVAILABLE
+        ? 'Server Unavailable'
+        : 'Waiting for server...'
+      : 'Sign In';
+
   return (
     <div style={{ maxWidth: '460px', marginInline: 'auto' }}>
       <div className="card">
@@ -49,6 +76,12 @@ export default function LoginPage() {
         <p style={{ color: 'var(--color-text-muted)' }}>
           Access your consumer cart, farmer store, or admin workspace.
         </p>
+
+        <ServerConnectionBanner
+          status={serverStatus}
+          message={serverMessage}
+          onRetry={retryServerCheck}
+        />
 
         {errorMsg && (
           <div className="alert alert-error" role="alert" aria-live="polite">
@@ -81,8 +114,12 @@ export default function LoginPage() {
             required
           />
 
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
-            {submitting ? 'Signing in...' : 'Sign In'}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!isServerReady || submitting}
+          >
+            {submitLabel}
           </button>
         </form>
 
